@@ -13,11 +13,31 @@ Reusable rotating N-way benchmark harness, plotting scripts, raw results, and fi
 
 ## Quick Start
 
-### Run the Benchmark Suite
+### 1. Obtain Benchmark Inputs (`.pt`)
+
+No `.pt` tensor files are committed to this repository (~311 GB on disk across all suites). Use the repository's existing [`reproduce/get_inputs.py`](../../reproduce/get_inputs.py) to fetch and build inputs:
+
+1. **For `graph_{fp8,bf16}` and `full_{fp8,bf16}` (92 workloads — publicly downloadable):**
+   ```bash
+   # Download published 1M BF16 prefills (layers 24 & 48 for GLM-5.1 trained & untrained init, 36 GB)
+   # from HuggingFace dataset YangshenDeng/flashtopk-reproduce-inputs, cut 128K..768K prefixes, and quantize FP8:
+   python reproduce/get_inputs.py hf
+
+   # Generate the random set (128K..1M, BF16 + FP8, seed 0):
+   python reproduce/get_inputs.py random
+   ```
+   All outputs are written into `reproduce/inputs/full_{bf16,fp8}/`, ready to pass directly via `--data-root reproduce/inputs`. (For a smaller quick check with layer 24 only at 128K & 1M, pass `--quick`.)
+
+2. **For `stage2_{fp8,bf16}` (21 GLM-5.1 layers `L0..L77`) and `init_{fp8,bf16}` (10 Init layers `L0..L72`):**
+   - Coverage note: `stage2` samples **21 evenly spaced layers** across GLM-5.1's 78 layers (`0, 4, 8, 12, 15, 19, 23, 27, 31, 35, 38, 42, 46, 50, 54, 58, 62, 65, 69, 73, 77`), and `init` samples **10 evenly spaced layers** (`0, 8, 16, ..., 72`). Each file stores the **last 32K query chunk** (`rows = 32,768`) over full KV lengths `128K–1M`.
+   - These multi-layer `.pt` dumps (~113 GB) are not yet published in the HuggingFace dataset. If `stage2_*` / `init_*` subdirectories are absent under `--data-root`, `run_suite.py` automatically skips them (`[SKIP]`) and still runs `graph_*` and `full_*`.
+   - To regenerate multi-layer dumps locally from GLM-5.1 weights (or Megatron-LM random initialization), update `dump.layers` in [`reproduce/pins.toml`](../../reproduce/pins.toml) and run [`reproduce/dump_sglang.py`](../../reproduce/dump_sglang.py) (`glm51` / `init`), then slice the last 32,768 query rows into `stage2_{bf16,fp8}/` or `init_{bf16,fp8}/`.
+
+### 2. Run the Benchmark Suite
 
 ```bash
 python benchmarks/full_suite/run_suite.py \
-  --data-root /path/to/flashtopk_inputs \
+  --data-root reproduce/inputs \
   --out-dir benchmarks/full_suite/results/my_run \
   --variant main=/path/to/flashtopk_main \
   --variant prev=/path/to/flashtopk_prev \
@@ -27,11 +47,11 @@ python benchmarks/full_suite/run_suite.py \
 
 Expected input layout under `--data-root`:
 
-- `full_{fp8,bf16}/{glm51,init,rand}_{128k,192k,256k,512k,768k,1m}/call*.pt` (full causal prefills, 30 calls per dtype)
-- `stage2_{fp8,bf16}/glm51_{128k,256k_first192k,256k,512k,1m_first768k,1m}/final.call*.pt` (21 GLM-5.1 layers `L0..L77`, last 32K query chunk, 126 calls per dtype)
-- `init_{fp8,bf16}/init_{128k,192k,256k,512k,768k,1m}/final.call*.pt` (10 untrained Init layers `L0..L72`, last 32K query chunk, 60 calls per dtype)
+- `full_{fp8,bf16}/{glm51,init,rand}_{128k,192k,256k,512k,768k,1m}/call*.pt` (full causal prefills, 30 calls per dtype — created by `reproduce/get_inputs.py hf` + `random`)
+- `stage2_{fp8,bf16}/glm51_{128k,256k_first192k,256k,512k,1m_first768k,1m}/final.call*.pt` (21 GLM-5.1 layers `L0..L77`, last 32K query chunk, 126 calls per dtype — optional, auto-skipped if missing)
+- `init_{fp8,bf16}/init_{128k,192k,256k,512k,768k,1m}/final.call*.pt` (10 untrained Init layers `L0..L72`, last 32K query chunk, 60 calls per dtype — optional, auto-skipped if missing)
 
-### Regenerate Figures
+### 3. Regenerate Figures
 
 ```bash
 python benchmarks/full_suite/plot_suite.py \
