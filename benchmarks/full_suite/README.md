@@ -1,15 +1,16 @@
 # FlashTopK Full SM100 Benchmark Suite (CUDA Graph + Full-Prefill + All-Layers)
 
-Reusable rotating N-way benchmark harness, plotting scripts, raw results, and figures covering **464 workloads** (FP8 & BF16) with **100% SHA-256 bit-exactness verification** across every run.
+Reusable rotating N-way benchmark harness, plotting scripts, raw results, and figures covering **464 workloads** (232 FP8 + 232 BF16) with **100% SHA-256 bit-exactness verification** across every run.
 
 ## Directory Layout
 
 - [`run_suite.py`](run_suite.py): Parameterized rotating N-way benchmark runner supporting all 8 suites (`graph_{fp8,bf16}`, `full_{fp8,bf16}`, `stage2_{fp8,bf16}`, `init_{fp8,bf16}`) with isolated worker subprocesses and per-call SHA-256 verification.
-- [`plot_suite.py`](plot_suite.py): Regenerates all 5 figures directly from a results JSON directory.
-- [`results/b200_pr9_3way/`](results/b200_pr9_3way/): Sanitized raw JSON records (464 workloads) and generated figures comparing:
+- [`plot_suite.py`](plot_suite.py): Regenerates all 5 4-way evolution figures directly from a results JSON directory.
+- [`results/b200_pr9_4way/`](results/b200_pr9_4way/): Sanitized raw JSON records (464 workloads) and generated figures comparing:
   - `main` (`a5c9a27`) — 1.00× baseline
-  - `PR #9 prev` (`d0eaa81`) — earlier commit on [Tencent-Hunyuan/FlashTopK#9](https://github.com/Tencent-Hunyuan/FlashTopK/pull/9)
-  - `PR #9 latest` (`db6571e`) — latest commit on [Tencent-Hunyuan/FlashTopK#9](https://github.com/Tencent-Hunyuan/FlashTopK/pull/9)
+  - `PR #9 v1` (`d0eaa81`) — 1st benchmarked commit on [Tencent-Hunyuan/FlashTopK#9](https://github.com/Tencent-Hunyuan/FlashTopK/pull/9)
+  - `PR #9 v2` (`db6571e`) — 2nd benchmarked commit on [Tencent-Hunyuan/FlashTopK#9](https://github.com/Tencent-Hunyuan/FlashTopK/pull/9)
+  - `PR #9 v3` (`512d700`) — latest commit on [Tencent-Hunyuan/FlashTopK#9](https://github.com/Tencent-Hunyuan/FlashTopK/pull/9)
 
 ## Quick Start
 
@@ -40,69 +41,66 @@ python benchmarks/full_suite/run_suite.py \
   --data-root reproduce/inputs \
   --out-dir benchmarks/full_suite/results/my_run \
   --variant main=/path/to/flashtopk_main \
-  --variant prev=/path/to/flashtopk_prev \
-  --variant latest=/path/to/flashtopk_latest \
+  --variant v1=/path/to/flashtopk_v1 \
+  --variant v2=/path/to/flashtopk_v2 \
+  --variant v3=/path/to/flashtopk_v3 \
   --suites graph_fp8 graph_bf16 full_fp8 full_bf16 stage2_fp8 stage2_bf16 init_fp8 init_bf16
 ```
-
-Expected input layout under `--data-root`:
-
-- `full_{fp8,bf16}/{glm51,init,rand}_{128k,192k,256k,512k,768k,1m}/call*.pt` (full causal prefills, 30 calls per dtype — created by `reproduce/get_inputs.py hf` + `random`)
-- `stage2_{fp8,bf16}/glm51_{128k,256k_first192k,256k,512k,1m_first768k,1m}/final.call*.pt` (21 GLM-5.1 layers `L0..L77`, last 32K query chunk, 126 calls per dtype — optional, auto-skipped if missing)
-- `init_{fp8,bf16}/init_{128k,192k,256k,512k,768k,1m}/final.call*.pt` (10 untrained Init layers `L0..L72`, last 32K query chunk, 60 calls per dtype — optional, auto-skipped if missing)
 
 ### 3. Regenerate Figures
 
 ```bash
 python benchmarks/full_suite/plot_suite.py \
-  --results-dir benchmarks/full_suite/results/b200_pr9_3way \
-  --out-dir benchmarks/full_suite/results/b200_pr9_3way/figures
+  --results-dir benchmarks/full_suite/results/b200_pr9_4way \
+  --out-dir benchmarks/full_suite/results/b200_pr9_4way/figures
 ```
 
 ---
 
-## Reference Run: B200 (SM100) 3-Way Comparison (`a5c9a27` vs `d0eaa81` vs `db6571e`)
+## Reference Run: B200 (SM100) 4-Way Comparison (`a5c9a27` vs `d0eaa81` vs `db6571e` vs `512d700`)
 
-- **Hardware & Runtime**: NVIDIA B200 (SM100), CUDA Driver 13.3, PyTorch 2.14.1+cu130, CUTLASS DSL 4.8.0 (required because `db6571e` uses `cpasync.CopyBulkTensor2DGather4G2SOp`, which is unavailable in `nvidia-cutlass-dsl==4.5.2`).
-- **Protocol**: Same-session rotating 3-way execution order `(A,B,C) -> (B,C,A) -> (C,A,B)` on a dedicated GPU.
-  - CUDA Graph suites: 3 warmup + median of 10 graph replays (plus eager vs graph digest check).
-  - Full-Prefill & All-Layer suites: 1 warmup + median of 3 timed runs.
-- **Exactness**: **464 / 464 workloads 100% SHA-256 bit-exact** (`main == prev == latest`).
+- **Hardware & Runtime**: NVIDIA B200 (SM100), CUDA Driver 13.3, PyTorch 2.14.1+cu130, CUTLASS DSL 4.8.0.
+- **Protocol**:
+  - CUDA Graph suites (32 shapes): true same-session rotating 4-way (`main`, `v1`, `v2`, `v3`), median of 10 graph replays after 3 warmups (plus eager vs graph digest check).
+  - Full-Prefill (60 calls) & All-Layer (372 calls) suites: each commit paired against its same-session `main` (`main` cross-session drift verified within `0.996×–1.005×`), median of 3 timed runs after 1 warmup.
+- **Exactness**: **464 / 464 workloads 100% SHA-256 bit-exact** (`main == v1 == v2 == v3`).
 
-### Summary Table
+### Overall Summary Table
 
-| Suite | Calls | FP8 `prev` Geomean | FP8 `latest` Geomean | BF16 `prev` Geomean | BF16 `latest` Geomean |
-|---|---:|---:|---:|---:|---:|
-| **CUDA Graph (16 shapes)** | 16 / dtype | `1.011×` (+1.1%) | `0.986×` (-1.4%) | `0.975×` (-2.5%) | **`1.007×` (+0.7%)** |
-| **Full-Prefill (128K–1M, L24/L48 + Init + Rand)** | 30 / dtype | `1.024×` (+2.4%) | `1.022×` (+2.2%) | `0.978×` (-2.2%) | `0.988×` (-1.2%) |
-| **All 21 GLM-5.1 Layers (`L0..L77`, 32K chunk)** | 126 / dtype | `1.042×` (+4.2%) | **`1.076×` (+7.6%)** | `1.002×` (+0.2%) | **`1.015×` (+1.5%)** |
-| **All 10 Untrained Init Layers (`L0..L72`, 32K chunk)** | 60 / dtype | `1.010×` (+1.0%) | `0.980×` (-2.0%) | `0.979×` (-2.1%) | `0.989×` (-1.1%) |
+| Suite | Calls | FP8 `v1 (d0ea)` | FP8 `v2 (db65)` | FP8 `v3 (512d)` | BF16 `v1 (d0ea)` | BF16 `v2 (db65)` | BF16 `v3 (512d)` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **CUDA Graph (16 shapes)** | 16 / dtype | `1.014×` | `1.007×` | **`1.051×`** | `0.966×` | `1.003×` | **`1.006×`** |
+| **Full-Prefill (128K–1M, L24/L48 + Init + Rand)** | 30 / dtype | `1.024×` | `1.022×` | **`1.061×`** (30/30) | `0.978×` | `0.988×` | **`1.012×`** |
+| **All 21 GLM-5.1 Layers (`L0..L77`, 32K chunk)** | 126 / dtype | `1.042×` | `1.076×` | **`1.101×`** (117/126) | `1.002×` | `1.015×` | `1.014×` |
+| **All 10 Untrained Init Layers (`L0..L72`, 32K chunk)** | 60 / dtype | `1.010×` | `0.980×` | **`1.047×`** (57/60) | `0.979×` | `0.989×` | **`1.010×`** |
+| **All 232 per dtype (Geomean)** | 232 / dtype | `1.030×` | `1.039×` | **`1.078×`** (218/232) | `0.991×` | `1.004×` | **`1.012×`** (160/232) |
+| **ALL 464 Workloads (Geomean)** | 464 total | `1.010×` | `1.021×` | **`1.045×`** (378/464) | — | — | — |
 
-#### Whole-Model Summed Latency Across All 21 GLM-5.1 Layers (`stage2`, `rows=32K`)
+#### Whole-Model Summed Speedup Across All 21 GLM-5.1 Layers (`stage2`, `rows=32K`)
 
-| SeqLen | FP8 `main` | FP8 `prev (d0eaa81)` | FP8 `latest (db6571e)` | BF16 `main` | BF16 `prev (d0eaa81)` | BF16 `latest (db6571e)` |
+| SeqLen | FP8 `v1` | FP8 `v2` | FP8 `v3 (512d)` | BF16 `v1` | BF16 `v2` | BF16 `v3 (512d)` |
 |---:|---:|---:|---:|---:|---:|---:|
-| **128K** | 284.6 ms | 268.9 ms (`1.058×`) | **244.7 ms (`1.163×`)** | 398.7 ms | 403.2 ms (`0.989×`) | **390.8 ms (`1.020×`)** |
-| **192K** | 378.0 ms | 358.5 ms (`1.054×`) | **324.8 ms (`1.164×`)** | 568.1 ms | 576.7 ms (`0.985×`) | **552.1 ms (`1.029×`)** |
-| **256K** | 479.1 ms | 456.9 ms (`1.049×`) | **446.1 ms (`1.074×`)** | 775.7 ms | 758.2 ms (`1.023×`) | **750.8 ms (`1.033×`)** |
-| **512K** | 850.7 ms | **828.5 ms (`1.027×`)** | 832.1 ms (`1.022×`) | 1426.3 ms | 1426.0 ms (`1.000×`) | **1413.5 ms (`1.009×`)** |
-| **768K** | 1337.0 ms | **1292.8 ms (`1.034×`)** | 1324.8 ms (`1.009×`) | 2185.5 ms | 2163.2 ms (`1.010×`) | **2161.8 ms (`1.011×`)** |
-| **1M** | 1690.0 ms | **1642.6 ms (`1.029×`)** | 1676.3 ms (`1.008×`) | 2812.2 ms | **2815.1 ms (`0.999×`)** | 2843.4 ms (`0.989×`) |
-| **Total Sum** | 5019.4 ms | 4848.1 ms (`1.035×`) | 4848.7 ms (`1.035×`) | 8166.5 ms | 8142.4 ms (`1.003×`) | **8112.5 ms (`1.007×`)** |
+| **128K** | `1.058×` | **`1.163×`** | `1.133×` | `0.989×` | **`1.020×`** | `1.017×` |
+| **192K** | `1.054×` | **`1.164×`** | `1.159×` | `0.985×` | `1.029×` | **`1.032×`** |
+| **256K** | `1.049×` | `1.074×` | **`1.108×`** | `1.023×` | **`1.033×`** | `1.000×` |
+| **512K** | `1.027×` | `1.022×` | **`1.082×`** | `1.000×` | `1.009×` | **`1.016×`** |
+| **768K** | `1.034×` | `1.009×` | **`1.079×`** | `1.010×` | `1.011×` | **`1.015×`** |
+| **1M** | `1.029×` | `1.008×` | **`1.072×`** | `0.999×` | `0.989×` | **`1.006×`** |
+| **Total Sum** | `1.035×` | `1.035×` | **`1.089×`** | `1.003×` | `1.007×` | **`1.012×`** |
 
 ### Figures
 
-#### 1. CUDA Graph (16 Shapes, FP8 & BF16)
-![CUDA Graph 3-Way B200](results/b200_pr9_3way/figures/pr9_3way_b200_cuda_graph.png)
+#### 1. CUDA Graph (16 Shapes, FP8 & BF16, 4-Way)
+![CUDA Graph 4-Way B200](results/b200_pr9_4way/figures/pr9_4way_b200_cuda_graph.png)
 
-#### 2. Full-Prefill Sweep (60 Calls, 128K–1M, FP8 & BF16)
-![Full-Prefill 3-Way B200](results/b200_pr9_3way/figures/pr9_3way_b200_full_prefill.png)
+#### 2. Full-Prefill Sweep (60 Calls, 128K–1M, FP8 & BF16, 4-Way)
+![Full-Prefill 4-Way B200](results/b200_pr9_4way/figures/pr9_4way_b200_full_prefill.png)
 
-#### 3. All-Layers Whole-Model Summary (21 GLM-5.1 + 10 Init Layers)
-![All-Layers Whole-Model Summary](results/b200_pr9_3way/figures/pr9_all_layers_whole_model.png)
+#### 3. All-Layers Whole-Model Summary (21 GLM-5.1 + 10 Init Layers, 4-Way)
+![All-Layers Whole-Model Summary 4-Way](results/b200_pr9_4way/figures/pr9_4way_all_layers_whole_model.png)
 
-#### 4. Per-Layer Breakdown — All 21 GLM-5.1 Layers (`L0..L77`, FP8)
-![Per-Layer GLM-5.1 FP8](results/b200_pr9_3way/figures/pr9_all_layers_glm51_fp8.png)
+#### 4. Per-Layer Breakdown — All 21 GLM-5.1 Layers (`L0..L77`, FP8, 4-Way)
+![Per-Layer GLM-5.1 FP8 4-Way](results/b200_pr9_4way/figures/pr9_4way_all_layers_glm51_fp8.png)
 
-#### 5. Per-Layer Breakdown — All 21 GLM-5.1 Layers (`L0..L77`, BF16)
-![Per-Layer GLM-5.1 BF16](results/b200_pr9_3way/figures/pr9_all_layers_glm51_bf16.png)
+#### 5. Per-Layer Breakdown — All 21 GLM-5.1 Layers (`L0..L77`, BF16, 4-Way)
+![Per-Layer GLM-5.1 BF16 4-Way](results/b200_pr9_4way/figures/pr9_4way_all_layers_glm51_bf16.png)
