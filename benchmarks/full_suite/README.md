@@ -4,6 +4,7 @@ Reusable rotating N-way benchmark harness, plotting scripts, raw results, and fi
 
 ## Directory Layout
 
+- **[`REPORT.md`](REPORT.md)**: Complete 4-way B200 (SM100) experiment report, full per-shape/per-layer tables, all 5 embedded figures, root-cause evolution analysis (`main` → `d0eaa81` → `db6571e` → `512d700`), cubin audit, and pre-merge code review checklist.
 - [`run_suite.py`](run_suite.py): Parameterized rotating N-way benchmark runner supporting all 8 suites (`graph_{fp8,bf16}`, `full_{fp8,bf16}`, `stage2_{fp8,bf16}`, `init_{fp8,bf16}`) with isolated worker subprocesses and per-call SHA-256 verification.
 - [`plot_suite.py`](plot_suite.py): Regenerates all 5 4-way evolution figures directly from a results JSON directory.
 - [`results/b200_pr9_4way/`](results/b200_pr9_4way/): Sanitized raw JSON records (464 workloads) and generated figures comparing:
