@@ -157,3 +157,38 @@ One remaining 1-line partial-revert bug was caught in the `512d700 → 4f18667` 
      in_win = interior | ((kv_idx >= sWin[(r, 0)]) & (kv_idx < sWin[(r, 1)]))
      ```
    - Once that 1-line fix is applied, **PR #9 is ready to merge**.
+
+
+---
+
+## Addendum: Verification of `4f18667` + `prune_sm100.py:1159` 1-Line Fix (`v4_fix1159`)
+
+Applied the 1-line fix in `flashtopk/kernels/prune_sm100.py:1159` (`in_win = interior | ((kv_idx >= sWin[(r, 0)]) & (kv_idx < sWin[(r, 1)]))`) on top of `4f18667` and verified both **packed BF16 sequences (`ks > 0`)** and the **full 464-workload suite** on B200 (SM100):
+
+- **Dual-version `pytest` (`nvidia-cutlass-dsl==4.5.2`)**: **125 / 125 GPU tests passed**.
+- **Cubin audit (`cuobjdump -res-usage`, `cutlass 4.8.0`)**: **10 / 10 SM100 cubins `STACK:0, LOCAL:0`** (`PruneSm100` BF16 24-col stays `REG:168, STACK:0`).
+- **Bit-Exactness**: **470 / 470 workloads 100% SHA-256 bit-exact** (6 packed BF16 + 464 full-suite workloads).
+
+### Packed BF16 Sequences (`ks > 0`, 1M KV Packed as `2×512K`, `4×256K`, `8×128K`)
+
+Every packed sequence confirms false-positive survivor mask bits in `4f18667` that disappear after the 1-line fix, speeding up adaptive latency across **6 / 6** packed cases (`+2.4%` Geomean over `4f18667`, up to `+7.3%` adaptive and `+9.6%` direct 24-col prune+refine):
+
+| Packed Workload (`rows=8192, nk=1M, BF16`) | False-Positive Mask Bits Removed (`v4 − fix`) | 24-col Prune+Refine (`main / v4 / fix`) | Adaptive End-to-End (`main / v4 / fix`) | `fix / v4` |
+|---|---:|---:|---:|---:|
+| `glm24_1m_pack4x256k_r8k` (`24col`) | **−42,586** | `8.96 / 9.14 / 9.03 ms` | `10.16 / 9.98 / 9.95 ms` | **`1.003×`** |
+| `glm24_1m_pack8x128k_r8k` (`24col`) | **−52,865** | `4.86 / 4.86 / 4.85 ms` | `5.90 / 5.85 / 5.80 ms` | **`1.008×`** |
+| `glm24_1m_pack2x512k_r8k` (`24col`) | **−11** | `18.71 / 19.06 / 20.49 ms` | `19.55 / 22.11 / 20.60 ms` | **`1.073×`** |
+| `init24_1m_pack4x256k_r8k` (`scan`) | **−9,626** | `13.53 / 13.22 / 13.21 ms` | `11.91 / 12.46 / 11.93 ms` | **`1.044×`** |
+| `init24_1m_pack8x128k_r8k` (`scan`) | **−20,568** | `8.53 / 7.93 / 7.91 ms` | `6.14 / 6.38 / 6.37 ms` | **`1.002×`** |
+| `init24_1m_pack2x512k_r8k` (`scan`) | **−3,629** | `24.06 / 24.87 / 22.70 ms` | `25.61 / 25.61 / 25.21 ms` | **`1.016×`** |
+| **Geomean (6 Packed BF16)** | **6 / 6 reduced** | — | `v4: 0.971×` → **`fix: 0.994×`** | **`1.024×`** |
+
+### Full 464-Workload Verification (`v4_fix1159` vs `main`, 464 / 464 SHA-256 Exact)
+
+| Suite | Calls | FP8 `v4_fix1159` | BF16 `v4_fix1159` |
+|---|---:|---:|---:|
+| **CUDA Graph (16 shapes)** | 16 / dtype | **`1.068×`** (16/16 wins, min `1.021×`) | **`1.021×`** (12/16 wins, min `0.989×`) |
+| **Full-Prefill (128K–1M)** | 30 / dtype | **`1.055×`** (30/30 wins, min `1.019×`) | **`1.009×`** (21/30 wins) |
+| **All 21 GLM-5.1 Layers (`L0..L77`)** | 126 / dtype | **`1.097×`** (116/126 wins, max `1.411×`) | **`1.011×`** (77/126 wins) |
+| **All 10 Init Layers (`L0..L72`)** | 60 / dtype | **`1.043×`** (57/60 wins) | **`1.007×`** (36/60 wins) |
+| **All 232 per dtype / ALL 464** | 232 / 464 | **`1.076×`** (219/232) | **`1.010×`** (146/232) · **ALL 464: `1.042×`** (365/464) |
