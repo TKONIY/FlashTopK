@@ -134,8 +134,9 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
         + scores
         + max_rows * (14 * 4)
         + SAMPLE_LEN * (HEAD_DIM * elem_bytes + 4)
-        + RECOVERY_ROWS * (NUM_HEADS * HEAD_DIM * elem_bytes + 3 * 4)
+        + RECOVERY_ROWS * (NUM_HEADS * HEAD_DIM * elem_bytes + NUM_HEADS * 4 + 3 * 4)
         + rec_stage
+        + 16384  # small control buffers and 512 B allocator alignment across ~30 tensors
     )
     dev_idx = _device_index(device)
     arch_major = torch.cuda.get_device_capability(dev_idx)[0] if dev_idx is not None else 10
