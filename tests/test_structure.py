@@ -286,17 +286,22 @@ def test_workspace_bytes():
     )
     # Monotonic in rows across the candidate_cap boundary (1023 -> 1024).
     assert flashtopk.workspace_bytes(1024, 1 << 20) >= flashtopk.workspace_bytes(1023, 1 << 20)
-    # Peak allocated memory of an adaptive pruning call fits within workspace_bytes().
+    # Peak allocated memory of an adaptive pruning call matches workspace_bytes() within allocator block rounding.
+    del sel
     q, kv, s, w, ks, ke = make_call(512, 131072, torch.float8_e4m3fn, seed=55)
     out = torch.empty(512, TOPK, dtype=torch.int32, device="cuda")
     flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn, chunk_size=512).run(q, kv, w, ks, ke, s, out=out)
     torch.cuda.synchronize()
+    torch.cuda.empty_cache()
     base = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn, chunk_size=512).run(q, kv, w, ks, ke, s, out=out)
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - base
-    assert flashtopk.workspace_bytes(512, 131072, topk=TOPK, chunk_size=512) >= peak
+    est = flashtopk.workspace_bytes(512, 131072, topk=TOPK, chunk_size=512)
+    # PyTorch's caching allocator refuses to split a <1 MiB remainder off a >1 MiB block (e.g. 1.125 MiB q_prune -> 2 MiB).
+    assert peak <= est + 2 * 1024 * 1024
+    assert peak >= est - 2 * 1024 * 1024
 
 
 def test_will_prune_and_zero_row_warmup():
