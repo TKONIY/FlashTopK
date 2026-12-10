@@ -52,8 +52,10 @@ num_heads: must be 32. dtype: torch.float8_e4m3fn or torch.bfloat16. device: def
 selector.plan(max_rows, max_kv, warmup=True) -> Selector
 """Allocates the workspace for calls of up to max_rows query rows over max_kv keys: about
 8 * min(max_rows, chunk_size) * max(4 * topk, 16384) bytes, plus a slice's scores (4 * min(max_rows, chunk_size) *
-topk bytes) unless return_scores. flashtopk.workspace_bytes(max_rows, max_kv, topk, chunk_size, return_scores) gives it.
-With warmup, compiles every CuTe kernel variant these calls can take.
+topk bytes) unless return_scores. flashtopk.workspace_bytes(max_rows, max_kv, topk, chunk_size, return_scores,
+dtype=..., pruning=..., device=...) gives a call's full peak memory, including the pruning plan and mask.
+With warmup, compiles every CuTe kernel variant these calls can take; plan(0, 0, warmup=True) compiles without
+allocating a workspace.
 Optional: run() grows the plan when a call is larger.
 """
 
@@ -79,6 +81,13 @@ indices = selector.run(q, kv, weights, ks, ke, kv_scales)
 ## Other interfaces
 
 ```python
+flashtopk.will_prune(rows, keys, *, dtype=torch.float8_e4m3fn, device=None) -> bool
+"""Whether adaptive key pruning can activate for a call of rows query rows over keys keys on device."""
+
+flashtopk.workspace_bytes(max_rows, max_kv, topk=2048, chunk_size=None, return_scores=False, *,
+                          dtype=torch.float8_e4m3fn, pruning="adaptive", device=None) -> int
+"""Peak device memory (bytes) of one call: Selector workspace plus pruning plan, survivor mask, and SM90 Q operand."""
+
 flashtopk.windows_from_cu_seqlens(cu_seqlens_q, cu_seqlens_k) -> (ks, ke)
 """Causal windows of packed sequences (varlen prefill), int32.
 The queries of sequence i are the last of its keys. Query t of sequence i sees keys

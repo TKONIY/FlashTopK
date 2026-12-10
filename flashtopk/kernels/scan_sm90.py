@@ -328,7 +328,8 @@ class ScanSm90:
                 # runs the scan, then the refine on the other rows).
                 if row_q < num_q:
                     sCnt[tidx] = mCandCnt[row_q]
-            sGate[tidx] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
+            if cutlass.const_expr(not self.dense):
+                sGate[tidx] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
             s = seq_len_kv
             e = Int32(0)
             if row_q < num_q:

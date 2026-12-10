@@ -195,8 +195,8 @@ class RefineSm90:
                 cute.arch.mbarrier_init(q_bar, 1)
                 cute.arch.mbarrier_init(count_bar, 1)
                 for i in cutlass.range_constexpr(NUM_TILES):
-                    cute.arch.mbarrier_init(full_tile + i, 1)  # its gather warp, once the copies have landed
-                    cute.arch.mbarrier_init(empty_tile + i, 4)  # the consuming group's four warps, done with it
+                    cute.arch.mbarrier_init(full_tile + i, 32)  # all 32 lanes of the gather warp, once copies land
+                    cute.arch.mbarrier_init(empty_tile + i, 128)  # all 128 threads of the consuming math warpgroup
                 cute.arch.mbarrier_init_fence()
             if tidx < BLOCK_Q:
                 row_q = query_start + tidx
@@ -293,9 +293,9 @@ class RefineSm90:
             running = running + c
         if gt == 0:
             sPrefix[nb] = total
-            sCounts[0] = total
         cute.arch.barrier(barrier_id=4, number_of_threads=128)
         if gt == 0:
+            sCounts[0] = total
             cute.arch.mbarrier_arrive(count_bar)
 
         tiles = (total + TILE - 1) // TILE
@@ -323,9 +323,7 @@ class RefineSm90:
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
             cute.arch.fence_view_async_shared()
-            cute.arch.sync_warp()
-            if lane == 0:
-                cute.arch.mbarrier_arrive(full_tile + s)
+            cute.arch.mbarrier_arrive(full_tile + s)
             if t + NUM_TILES < tiles:
                 i0, i1 = self._locate(t + NUM_TILES, lane, nb, kv_start, total, mask_base, sPrefix)
 
@@ -396,9 +394,7 @@ class RefineSm90:
                 scale0 = select_f32(valid0, sMetaScale[(s, key_lo)], Float32(0.0))
                 scale1 = select_f32(valid1, sMetaScale[(s, key_lo + 8)], Float32(0.0))
                 # The tile's operands and metadata are used: it may be refilled.
-                cute.arch.sync_warp()
-                if lane == 0:
-                    cute.arch.mbarrier_arrive(empty_tile + s)
+                cute.arch.mbarrier_arrive(empty_tile + s)
                 raws = score_owned(acc, sWq, lane, scale0, scale1)
                 takes, ballots = owned_hits(raws, key0, key1, gates, win_lo, win_len)
                 if c + 1 < count:

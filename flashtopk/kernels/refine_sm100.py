@@ -274,13 +274,13 @@ class RefineSm100:
             if tidx == 0:
                 cute.arch.mbarrier_init(q_bar, 1)
                 cute.arch.mbarrier_init(count_bar, 1)
-                empty_arrivals = 9 if self.is16 else 5  # 1 UMMA commit + 8 (row-split) or 4 (key-split) math warps
+                empty_arrivals = (1 + 8 * 32) if self.is16 else (1 + 4 * 32)  # 1 UMMA commit + consuming math threads
                 for i in cutlass.range_constexpr(nt):
-                    cute.arch.mbarrier_init(full_tile + i, 1)
+                    cute.arch.mbarrier_init(full_tile + i, 32)
                     cute.arch.mbarrier_init(empty_tile + i, empty_arrivals)
                 for i in cutlass.range_constexpr(2):
                     cute.arch.mbarrier_init(full_tmem + i, 1)
-                    cute.arch.mbarrier_init(empty_tmem + i, 4)
+                    cute.arch.mbarrier_init(empty_tmem + i, 4 * 32)
                 cute.arch.mbarrier_init_fence()
             if tidx < self.block_q:
                 row_q = query_start + tidx
@@ -447,9 +447,9 @@ class RefineSm100:
             running = running + c
         if gt == 0:
             sPrefix[nb] = total
-            sCounts[0] = total
         cute.arch.barrier(barrier_id=3, number_of_threads=128)
         if gt == 0:
+            sCounts[0] = total
             cute.arch.mbarrier_arrive(count_bar)
 
         # Slot 32j + lane of compact tile t holds survivor 128t + 32j + lane. The next tile's keys are located while
@@ -481,9 +481,7 @@ class RefineSm100:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.fence_view_async_shared()
-                cute.arch.sync_warp()
-                if lane == 0:
-                    cute.arch.mbarrier_arrive(full_tile + s)
+                cute.arch.mbarrier_arrive(full_tile + s)
                 if t + nt < tiles:
                     i0, i1, i2, i3 = self._locate(t + nt, lane, nb, kv_start, total, mask_base_0, mask_base_1, sPrefix)
 
@@ -601,9 +599,7 @@ class RefineSm100:
             kv_idx = select_i32(valid, sMetaIdx[(s, slot)], 0)
             scale = sMetaScale[(s, slot)]
             # Release compact tile metadata immediately so gather warps can refill it during math/STGs.
-            cute.arch.sync_warp()
-            if lane == 0:
-                cute.arch.mbarrier_arrive(empty_tile + s)
+            cute.arch.mbarrier_arrive(empty_tile + s)
 
             red = []
             for r in cutlass.range_constexpr(self.rows_per_wg):
@@ -616,9 +612,7 @@ class RefineSm100:
                     cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, 0, 2 * r + 2)], tTR_rAcc)
                 else:
                     cute.arch.fence_view_async_tmem_load()
-                    cute.arch.sync_warp()
-                    if lane == 0:
-                        cute.arch.mbarrier_arrive(empty_tmem + wg)
+                    cute.arch.mbarrier_arrive(empty_tmem + wg)
                 acc_hi = tTR_rAcc2.load()
                 s0, s1 = self._accum_heads(acc_hi, w_cache, sWarpWeights, warp_idx, r, 16, s0, s1)
                 sx, sy = cute.arch.add_packed_f32x2(s0, s1)

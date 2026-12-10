@@ -251,7 +251,8 @@ class PruneSm90:
         if tidx < BLOCK_Q:
             row_q = query_start + tidx
             row = min(row_q, num_q - 1)
-            sRow[(tidx, COLS)] = mAllowance[row]
+            if has_work:
+                sRow[(tidx, COLS)] = mAllowance[row]
             sRow[(tidx, COLS + 1)] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
             s = seq_len_kv
             e = Int32(0)

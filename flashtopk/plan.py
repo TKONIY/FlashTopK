@@ -551,6 +551,33 @@ def adaptive_threshold(device_index: int, bf16: bool, seq_len_kv: int, cols: int
     return min(max((1.0 - p * 131072 / seq_len_kv - c) / b, 0.0), 1.0)
 
 
+def pruning_workspace_bytes(num_q: int, seq_len_kv: int, dtype: torch.dtype, arch_major: int, *,
+                            three_way: bool = False) -> int:
+    """Peak transient bytes of one call's pruning plan (_Plan) and survivor bitmask (prune_mask)."""
+    if num_q <= 0 or seq_len_kv <= 0:
+        return 0
+    bf16 = dtype == torch.bfloat16
+    elem_bytes = 2 if bf16 else 1
+    alloc_cols = PRUNE_COLS_24 if three_way else PRUNE_COLUMNS
+    has_lin = arch_major == 10 and not (bf16 and alloc_cols == PRUNE_COLS_24)
+    alloc_q_per_row = (alloc_cols + 2) if has_lin else alloc_cols
+    alloc_w_cols = (alloc_cols + 4) if has_lin else alloc_cols
+    padded = ((num_q + 15) // 16) * 16
+    est_rows = estimate_rows(num_q)
+    knsc_elems = ((seq_len_kv + 3) // 4) * 4
+    plan_bytes = (
+        padded * alloc_q_per_row * 128 * elem_bytes
+        + num_q * alloc_w_cols * 4
+        + num_q * 4
+        + (2 if three_way else 1) * est_rows * EST_WORDS * 4
+        + _PLAN_SAMPLES * (128 * elem_bytes + 8)
+        + knsc_elems * 4
+    )
+    m0, m1, m2 = launch.mask_shape(num_q, seq_len_kv)
+    mask_bytes = m0 * m1 * m2 * 4
+    return plan_bytes + mask_bytes
+
+
 def adaptive_estimate(q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket, flag, scan_ks, prune_ks,
                       estimate=None, prune24_ks=None, *, use_eff_window: bool = False):
     """The plan of the estimate groups' rows, then the GPU's choice: ``flag`` (int32[1]) = 0 (scan), 1 (16-col

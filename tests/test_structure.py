@@ -276,3 +276,24 @@ def test_workspace_bytes():
     without = flashtopk.workspace_bytes(4096, 131072)
     assert without == flashtopk.workspace_bytes(4096, 131072, return_scores=True) + 4096 * TOPK * 4
     assert without >= (sel._arena.numel() + sel._scores.numel()) * 4
+    # Full peak bytes include pruning plan + survivor mask when adaptive pruning applies.
+    assert flashtopk.workspace_bytes(0, 131072) == 0
+    off_bytes = flashtopk.workspace_bytes(4096, 1 << 20, pruning="off")
+    adapt_bytes = flashtopk.workspace_bytes(4096, 1 << 20, pruning="adaptive")
+    assert adapt_bytes > off_bytes
+    assert flashtopk.workspace_bytes(4096, 65536, pruning="adaptive") == flashtopk.workspace_bytes(
+        4096, 65536, pruning="off"
+    )
+    # Monotonic in rows across the candidate_cap boundary (1023 -> 1024).
+    assert flashtopk.workspace_bytes(1024, 1 << 20) >= flashtopk.workspace_bytes(1023, 1 << 20)
+
+
+def test_will_prune_and_zero_row_warmup():
+    assert not flashtopk.will_prune(1, 131072)
+    assert not flashtopk.will_prune(511, 131072)
+    assert not flashtopk.will_prune(512, 131072 - 1)
+    assert flashtopk.will_prune(512, 131072)
+    assert flashtopk.will_prune(512, 131072, dtype=torch.bfloat16)
+    sel = flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn).plan(0, 0, warmup=True)
+    assert sel._arena is None and sel.max_rows == 0
+

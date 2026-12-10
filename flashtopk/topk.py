@@ -30,9 +30,9 @@ import torch
 
 from . import plan as planner
 from .kernels import launch
-from .kernels.common import HEAD_DIM, PRUNE_COLS_24
+from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, PRUNE_COLS_24
 from .kernels.selection import H_CAND_MAX, HEALTH_WORDS, RECOVERY_ROWS
-from .recovery import Recovery
+from .recovery import Recovery, recovery_splits
 
 NUM_BUCKETS = 256
 SAMPLE_LEN = 8192
@@ -79,15 +79,77 @@ def _arena_elements(rows: int, seq_len_kv: int, topk: int) -> int:
     return max(2 * rows * candidate_cap(topk, rows, seq_len_kv), rows * width, RECOVERY_ROWS * seq_len_kv)
 
 
+def _device_index(device: Optional[Union[torch.device, str, int]]) -> Optional[int]:
+    if device is None:
+        return torch.cuda.current_device() if torch.cuda.is_available() else None
+    if isinstance(device, int):
+        return device
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"device must be CUDA, got {dev}")
+    return dev.index if dev.index is not None else torch.cuda.current_device()
+
+
+def will_prune(rows: int, keys: int, *, dtype: torch.dtype = torch.float8_e4m3fn,
+               device: Optional[Union[torch.device, str, int]] = None) -> bool:
+    """Whether adaptive key pruning can activate for a call of ``rows`` query rows over ``keys`` keys on ``device``."""
+    if dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise ValueError(f"dtype must be torch.float8_e4m3fn or torch.bfloat16, got {dtype}")
+    if rows < planner.ADAPTIVE_MIN_ROWS or keys < planner.ADAPTIVE_MIN_KEYS:
+        return False
+    dev_idx = _device_index(device)
+    if dev_idx is None:
+        return False
+    bf16 = dtype == torch.bfloat16
+    if planner.adaptive_threshold(dev_idx, bf16, keys) > 0.0:
+        return True
+    if keys >= planner.THREE_WAY_MIN_KEYS and torch.cuda.get_device_capability(dev_idx)[0] == 10:
+        return planner.adaptive_threshold(dev_idx, bf16, keys, PRUNE_COLS_24) > 0.0
+    return False
+
+
 def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Optional[int] = None,
-                    return_scores: bool = False) -> int:
-    """Device memory a Selector planned for (max_rows, max_kv) holds, about: dominated by the candidate buffers
-    (2 * 4 bytes * rows * candidate_cap), for at most chunk_size rows, plus a slice's scores without return_scores."""
+                    return_scores: bool = False, *, dtype: torch.dtype = torch.float8_e4m3fn,
+                    pruning: str = "adaptive",
+                    device: Optional[Union[torch.device, str, int]] = None) -> int:
+    """Peak device memory (bytes) of a Selector planned for ``(max_rows, max_kv)`` plus per-call transient buffers
+    (pruning plan and survivor mask when ``pruning`` can activate, and SM90's transposed Q operand)."""
+    if max_rows < 0 or max_kv < 0:
+        raise ValueError(f"max_rows and max_kv must be non-negative, got {max_rows}, {max_kv}")
+    if dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise ValueError(f"dtype must be torch.float8_e4m3fn or torch.bfloat16, got {dtype}")
+    if pruning not in PRUNING:
+        raise ValueError(f"pruning must be one of {PRUNING}, got {pruning!r}")
     max_rows = min(max_rows, chunk_size or DEFAULT_CHUNK_SIZE)
+    if max_rows == 0:
+        return 0
+    elem_bytes = 2 if dtype == torch.bfloat16 else 1
     rows = [r for r in (max_rows, min(max_rows, 1023), min(max_rows, 127)) if r > 0]
     arena = max(_arena_elements(r, max_kv, topk) for r in rows) * 4
     scores = 0 if return_scores else max_rows * topk * 4
-    return arena + scores + max_rows * (4 * 4 + 3 * 4) + RECOVERY_ROWS * 32 * 128 * 2
+    rec_splits = recovery_splits(max_kv) if max_kv > 0 else 1
+    rec_stage = (RECOVERY_ROWS * rec_splits * topk * 8) if rec_splits > 1 else 0
+    selector_bytes = (
+        arena
+        + scores
+        + max_rows * (14 * 4)
+        + SAMPLE_LEN * (HEAD_DIM * elem_bytes + 4)
+        + RECOVERY_ROWS * (NUM_HEADS * HEAD_DIM * elem_bytes + 3 * 4)
+        + rec_stage
+    )
+    dev_idx = _device_index(device)
+    arch_major = torch.cuda.get_device_capability(dev_idx)[0] if dev_idx is not None else 10
+    prune_bytes = 0
+    if max_kv > 0 and (pruning == "always" or (pruning == "adaptive" and will_prune(max_rows, max_kv, dtype=dtype,
+                                                                                    device=device))):
+        three_way = pruning == "adaptive" and arch_major == 10 and max_kv >= planner.THREE_WAY_MIN_KEYS
+        prune_bytes = planner.pruning_workspace_bytes(max_rows, max_kv, dtype, arch_major, three_way=three_way)
+    sm90_q_bytes = (
+        math.ceil(max_rows / NEXT_N) * NEXT_N * NUM_HEADS * HEAD_DIM * elem_bytes
+        if arch_major == 9
+        else 0
+    )
+    return selector_bytes + prune_bytes + sm90_q_bytes
 
 
 def windows_from_cu_seqlens(cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor) -> Tuple[torch.Tensor,
@@ -198,7 +260,7 @@ class Selector:
                           words_per_head)
         max_rows = min(max_rows, self.chunk_size)
         max_rows, max_kv = max(max_rows, self.max_rows), max(max_kv, self.max_kv)
-        if max_rows == self.max_rows and max_kv == self.max_kv and self._arena is not None:
+        if max_rows == 0 or (max_rows == self.max_rows and max_kv == self.max_kv and self._arena is not None):
             return self
         dev = self.device
         rows = [r for r in (max_rows, min(max_rows, 1023), min(max_rows, 127)) if r > 0]
