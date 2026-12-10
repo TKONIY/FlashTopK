@@ -299,9 +299,8 @@ def test_workspace_bytes():
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - base
     est = flashtopk.workspace_bytes(512, 131072, topk=TOPK, chunk_size=512)
-    # PyTorch's caching allocator refuses to split a <1 MiB remainder off a >1 MiB block (e.g. 1.125 MiB q_prune -> 2 MiB).
-    assert peak <= est + 2 * 1024 * 1024
-    assert peak >= est - 2 * 1024 * 1024
+    # Caching allocator refuses to split a <1 MiB remainder off a >1 MiB block (e.g. 1.125 MiB q_prune -> 2 MiB).
+    assert abs(peak - est) <= 2 * 1024 * 1024
 
 
 def test_will_prune_and_zero_row_warmup():

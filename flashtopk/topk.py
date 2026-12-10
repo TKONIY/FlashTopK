@@ -136,13 +136,12 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
         + SAMPLE_LEN * (HEAD_DIM * elem_bytes + 4)
         + RECOVERY_ROWS * (NUM_HEADS * HEAD_DIM * elem_bytes + NUM_HEADS * 4 + 3 * 4)
         + rec_stage
-        + 16384  # small control buffers and 512 B allocator alignment across ~30 tensors
     )
     dev_idx = _device_index(device)
     arch_major = torch.cuda.get_device_capability(dev_idx)[0] if dev_idx is not None else 10
     prune_bytes = 0
     if max_kv > 0 and (pruning == "always" or (pruning == "adaptive" and will_prune(max_rows, max_kv, dtype=dtype,
-                                                                                    device=device))):
+                                                                                    device=dev_idx))):
         three_way = pruning == "adaptive" and arch_major == 10 and max_kv >= planner.THREE_WAY_MIN_KEYS
         prune_bytes = planner.pruning_workspace_bytes(max_rows, max_kv, dtype, arch_major, three_way=three_way)
     sm90_q_bytes = (
