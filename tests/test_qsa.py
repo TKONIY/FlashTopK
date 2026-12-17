@@ -227,6 +227,15 @@ def test_qsa_api_contracts_empty_and_workspace():
     idx = sel.run(q, kv_empty, None, ks, ke, None)
     assert idx.shape == (8, QSA_TOPK) and bool((idx == -1).all())
 
+    # Short-row split-dense direct path (16, 64, 256 rows) & multi-split scan (300 rows) bit-exactness
+    for rows, nk in ((16, 32768), (64, 65536), (256, 32768), (300, 32768)):
+        q_s, kv_s, _, _, ks_s, ke_s = make_qsa_call(rows, nk, torch.float8_e4m3fn, seed=rows)
+        s_s = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.float8_e4m3fn, pruning="off",
+                                 return_scores=True, score_divisor=QSA_DIV)
+        got_s = s_s.run(q_s, kv_s, None, ks_s, ke_s, None)
+        ref_s = canonical_topk(qsa_dense_scores(q_s, kv_s, None, None, ks_s, ke_s, score_divisor=QSA_DIV), QSA_TOPK)
+        assert_same(got_s, ref_s)
+
     # pruning="always" rejected for H=4
     with pytest.raises(ValueError):
         flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.bfloat16, pruning="always")

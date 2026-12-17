@@ -54,13 +54,17 @@ NUM_UMMA_STAGES = 2
 
 
 class QsaScanSm100:
-    """SM100 4-head QSA scan for block_q in {32, 64}, BF16 or FP8 (unscaled or scaled)."""
+    """SM100 4-head QSA scan for block_q in {32, 64}, BF16 or FP8 (unscaled or scaled).
+
+    split_mode: 0 = single_split (SMEM sCnt cursor), 1 = pure multi-split (global atomicAdd, no sCnt),
+                2 = hybrid tail-wave (full waves use SMEM sCnt, partial tail uses global atomicAdd).
+    """
 
     def __init__(
         self,
         *,
         block_q: int = 64,
-        single_split: bool = False,
+        split_mode: int = 0,
         bf16: bool = True,
         has_scales: bool = False,
         dense: bool = False,
@@ -71,7 +75,11 @@ class QsaScanSm100:
             raise ValueError(f"QsaScanSm100 block_q must be 32 or 64, got {block_q}")
         self.block_q = block_q
         self.num_math_wg = block_q // WG_ROWS  # 2 or 4
-        self.single_split = single_split and not dense
+        self.split_mode = 1 if dense else split_mode
+        self.single_split = (self.split_mode == 0) and not dense
+        self.pure_multi = (self.split_mode == 1) and not dense
+        self.hybrid_tail = (self.split_mode == 2) and not dense
+        self.has_scnt = (not dense) and (not self.pure_multi)
         self.bf16 = bf16
         self.has_scales = has_scales and not bf16
         self.dense = dense
@@ -191,6 +199,10 @@ class QsaScanSm100:
         split, tile_splits = Int32(0), Int32(1)
         if cutlass.const_expr(self.single_split):
             tile = num_tiles - 1 - bidx
+        elif cutlass.const_expr(self.pure_multi or self.dense):
+            tile = num_tiles - 1 - bidx
+            split = bidy
+            tile_splits = num_splits
         else:
             tail_tiles = max(num_tiles - full_tiles, Int32(1))
             is_tail = bidx >= full_tiles
@@ -290,9 +302,13 @@ class QsaScanSm100:
             sW = smem.allocate_tensor(
                 Float32, cute.make_layout((block_q, NUM_HEADS), stride=(NUM_HEADS, 1)), byte_alignment=16
             )
-        sGate = smem.allocate_tensor(Float32, cute.make_layout((block_q,)), byte_alignment=16)
+        sGate = None
+        if cutlass.const_expr(not self.dense):
+            sGate = smem.allocate_tensor(Float32, cute.make_layout((block_q,)), byte_alignment=16)
         sWin = smem.allocate_tensor(Int32, cute.make_layout((block_q, 2), stride=(2, 1)), byte_alignment=16)
-        sCnt = smem.allocate_tensor(Int32, cute.make_layout((block_q,)), byte_alignment=16)
+        sCnt = None
+        if cutlass.const_expr(self.has_scnt):
+            sCnt = smem.allocate_tensor(Int32, cute.make_layout((block_q,)), byte_alignment=16)
 
         thr_mma = tiled_mma.get_slice(0)
         gA = cute.local_tile(
@@ -402,15 +418,16 @@ class QsaScanSm100:
         tCtAcc_fake_staged, tidx, tmem, warpgroup_idx,
     ):
         cute.arch.setmaxregister_increase(self.math_wg_registers)
-        cnt_addr = make_warp_uniform_i64(mCandCnt.iterator.toint())
         use_cursor = cutlass.Boolean(tile_splits == Int32(1))
 
         if not has_work:
-            if cutlass.const_expr(not self.dense):
+            if cutlass.const_expr(self.has_scnt):
                 if use_cursor & (tidx < self.block_q):
                     row_q = query_start + tidx
                     if row_q < num_q:
-                        store_global_b32(cnt_addr + cutlass.Int64(row_q) * cutlass.Int64(4), Int32(0))
+                        store_global_b32(
+                            mCandCnt.iterator.toint() + cutlass.Int64(row_q) * cutlass.Int64(4), Int32(0)
+                        )
         else:
             tmem.allocate(self.num_tmem_alloc_cols_total)
             named_barrier_sync_unaligned(self.tmem_barrier_threads)
@@ -437,6 +454,7 @@ class QsaScanSm100:
                 row = min(row_q, num_q - 1)
                 if cutlass.const_expr(not self.dense):
                     sGate[tidx] = loose_raw_gate(mInvDelta[row], mOrigin[row], mThBucket[row])
+                if cutlass.const_expr(self.has_scnt):
                     sCnt[tidx] = Int32(0)
                 s, e = seq_len_kv, Int32(0)
                 if row_q < num_q:
@@ -465,7 +483,9 @@ class QsaScanSm100:
             idx_addr = make_warp_uniform_i64(mCandIdx.iterator.toint())
             val_stride = make_warp_uniform_i64(mCandVal.layout.stride[0])
             idx_stride = make_warp_uniform_i64(mCandIdx.layout.stride[0])
-            scnt_addr = sCnt.iterator.toint()
+            scnt_addr = Int32(0)
+            if cutlass.const_expr(self.has_scnt):
+                scnt_addr = sCnt.iterator.toint()
 
             for blk in cutlass.range(num_kv, unroll=1):
                 blk_lo = kv_start + blk * BLOCK_KV
@@ -576,11 +596,19 @@ class QsaScanSm100:
                                 pop = Int32(cute.arch.popc(lane_mask_val))
                                 if cutlass.const_expr(self.single_split):
                                     lane_base = atomic_add_shared_i32(scnt_addr + Int32((sub_r0 + lane) * 4), pop)
+                                elif cutlass.const_expr(self.pure_multi):
+                                    lane_base = atomic_add_global_i32(
+                                        mCandCnt.iterator.toint()
+                                        + cutlass.Int64(query_start + sub_r0 + lane) * cutlass.Int64(4),
+                                        pop,
+                                    )
                                 elif use_cursor:
                                     lane_base = atomic_add_shared_i32(scnt_addr + Int32((sub_r0 + lane) * 4), pop)
                                 else:
                                     lane_base = atomic_add_global_i32(
-                                        cnt_addr + cutlass.Int64(query_start + sub_r0 + lane) * cutlass.Int64(4), pop
+                                        mCandCnt.iterator.toint()
+                                        + cutlass.Int64(query_start + sub_r0 + lane) * cutlass.Int64(4),
+                                        pop,
                                     )
                             for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
                                 m = masks[r]
@@ -599,17 +627,23 @@ class QsaScanSm100:
                                                 kv_idx,
                                             )
 
-            cute.arch.barrier(barrier_id=2, number_of_threads=self.num_math_threads)
-            if cutlass.const_expr(not self.dense):
+            if cutlass.const_expr(self.has_scnt):
+                cute.arch.barrier(barrier_id=2, number_of_threads=self.num_math_threads)
                 if cutlass.const_expr(self.single_split):
                     if tidx < self.block_q:
                         row_q = query_start + tidx
                         if row_q < num_q:
-                            store_global_b32(cnt_addr + cutlass.Int64(row_q) * cutlass.Int64(4), sCnt[tidx])
+                            store_global_b32(
+                                mCandCnt.iterator.toint() + cutlass.Int64(row_q) * cutlass.Int64(4), sCnt[tidx]
+                            )
                 elif use_cursor:
                     if tidx < self.block_q:
                         row_q = query_start + tidx
                         if row_q < num_q:
-                            store_global_b32(cnt_addr + cutlass.Int64(row_q) * cutlass.Int64(4), sCnt[tidx])
+                            store_global_b32(
+                                mCandCnt.iterator.toint() + cutlass.Int64(row_q) * cutlass.Int64(4), sCnt[tidx]
+                            )
+            else:
+                cute.arch.barrier(barrier_id=2, number_of_threads=self.num_math_threads)
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)

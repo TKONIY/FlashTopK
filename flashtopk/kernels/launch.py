@@ -209,25 +209,22 @@ def pick_qsa_sm100_block_q(num_q: int, bf16: bool, dense: bool) -> int:
     env_bq = os.environ.get("FLASHTOPK_QSA_BLOCK_Q")
     if env_bq:
         return int(env_bq)
-    if (dense and num_q <= 64) or (bf16 and not dense and 2048 < num_q <= 4096):
+    if (dense and num_q <= 64) or (not dense and num_q <= 64):
+        return 32
+    if not dense and 2048 < num_q <= 4096:
         return 32
     return QSA_BLOCK_Q
 
 
 def qsa_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int, next_n: int) -> Tuple[int, int, int]:
-    """Schedule QSA CTAs without thrashing global atomics: keep high-occupancy single-wave grids single-split."""
+    """Schedule QSA CTAs to saturate one full GPU wave without tail-wave quantization."""
     num_tiles = math.ceil(num_q / next_n)
-    if int(0.75 * sm_count) <= num_tiles <= sm_count:
+    if int(0.68 * sm_count) <= num_tiles <= sm_count:
         return 1, num_tiles, 1
     if num_tiles < sm_count:
         max_useful = max(1, (math.ceil(seq_len_kv / BLOCK_KV) + 3) // 4)
-        best_s, best = 1, 0.0
-        for s in range(1, min(max_useful, 4) + 1):
-            ctas = num_tiles * s
-            eff = ctas / (math.ceil(ctas / sm_count) * sm_count)
-            if eff > best + 0.08:
-                best, best_s = eff, s
-        return best_s, num_tiles, 1
+        splits = min(max_useful, max(1, sm_count // num_tiles))
+        return splits, num_tiles, 1
     return pick_scan_schedule(num_q, seq_len_kv, sm_count, next_n=next_n)
 
 
@@ -292,13 +289,13 @@ def _scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket,
 
 
 @functools.cache
-def _compile_qsa_scan_sm100(block_q: int, single_split: bool, bf16: bool, has_scales: bool, dense: bool,
+def _compile_qsa_scan_sm100(block_q: int, split_mode: int, bf16: bool, has_scales: bool, dense: bool,
                             has_weights: bool, has_divisor: bool):
     num_q, num_q_heads, w_rows, seq_len_kv, num_scales, cand_cap = (cute.sym_int() for _ in range(6))
     elem = _elem(bf16)
     return cute.compile(
         QsaScanSm100(
-            block_q=block_q, single_split=single_split, bf16=bf16, has_scales=has_scales, dense=dense,
+            block_q=block_q, split_mode=split_mode, bf16=bf16, has_scales=has_scales, dense=dense,
             has_weights=has_weights, has_divisor=has_divisor,
         ),
         make_fake_tensor(elem, (seq_len_kv, HEAD_DIM), divisibility=16),
@@ -333,10 +330,10 @@ def _qsa_scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_buc
     has_divisor = score_divisor != 1.0
     block_q = pick_qsa_sm100_block_q(num_q, bf16, dense)
     num_splits, full_tiles, tail_chunks = qsa_scan_schedule(num_q, seq_len_kv, sm_count(q.device.index), next_n=block_q)
-    single_split = num_splits == 1 and tail_chunks == 1 and not dense
+    split_mode = 1 if dense else (0 if (num_splits == 1 and tail_chunks == 1) else (1 if tail_chunks == 1 else 2))
     scales = padded_scales(kv_scales) if has_scales else _ones(q.device.index, 4)
     w_arg = weights if has_weights else _dummy_qsa_weights(q.device.index)
-    _compile_qsa_scan_sm100(block_q, single_split, bf16, has_scales, dense, has_weights, has_divisor)(
+    _compile_qsa_scan_sm100(block_q, split_mode, bf16, has_scales, dense, has_weights, has_divisor)(
         as_operand(kv), as_operand(q).view(num_q * QSA_HEADS, HEAD_DIM, 1), w_arg, scales, ks, ke, origin,
         inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, full_tiles, tail_chunks,
         1.0 / score_divisor,
@@ -896,20 +893,20 @@ def select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_ro
     )
 
 
-def select_dense(dense, ks, ke, row_map, scores, indices, splits: int = 1) -> None:
+def select_dense(dense, ks, ke, row_map, scores, indices, splits: int = 1, write_scores: bool = True) -> None:
     health, bad_rows = _unused_health(dense.device.index)
     dummy_f = ks.view(torch.float32)
-    _compile_select(scores.shape[1], DENSE, True, False)(
+    _compile_select(scores.shape[1], DENSE, write_scores, False)(
         dense, dense.view(torch.int32), ks, ks, ke, row_map, dummy_f, dummy_f, ks, scores, indices, health, bad_rows,
         dense.shape[0] * splits, splits, 0,
     )
 
 
-def select_staged(stage_scores, stage_indices, row_map, scores, indices) -> None:
+def select_staged(stage_scores, stage_indices, row_map, scores, indices, write_scores: bool = True) -> None:
     health, bad_rows = _unused_health(stage_scores.device.index)
     slots = row_map.shape[0]
     dummy_f = row_map.view(torch.float32)
-    _compile_select(scores.shape[1], STAGED, True, False)(
+    _compile_select(scores.shape[1], STAGED, write_scores, False)(
         stage_scores.view(slots, -1), stage_indices.view(slots, -1), row_map, row_map, row_map, row_map,
         dummy_f, dummy_f, row_map, scores, indices, health, bad_rows, slots, 1, 0,
     )
@@ -968,15 +965,15 @@ def warmup(arch_major: int, bf16: bool, topk: int, words_per_head: int, heads: i
         else:
             for hs in scale_modes:
                 for bq in (32, 64):
-                    for single_split in (True, False):
-                        _compile_qsa_scan_sm100(bq, single_split, bf16, hs, False, False, has_div)
-                    _compile_qsa_scan_sm100(bq, False, bf16, hs, True, False, has_div)
+                    for sm in (0, 1, 2):
+                        _compile_qsa_scan_sm100(bq, sm, bf16, hs, False, False, has_div)
+                    _compile_qsa_scan_sm100(bq, 1, bf16, hs, True, False, has_div)
                 _compile_sample_gather(bf16, hs)
         _compile_seed_prep()
         for write_scores in (False, True):
             _compile_select(topk, CANDIDATES, write_scores, True)
-        for source in (DENSE, STAGED):
-            _compile_select(topk, source, True, False)
+            for source in (DENSE, STAGED):
+                _compile_select(topk, source, write_scores, False)
         _compile_triage(words_per_head, arch_major == 9, heads=heads, has_weights=False)
         return
 

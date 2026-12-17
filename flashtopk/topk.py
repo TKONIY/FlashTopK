@@ -33,7 +33,7 @@ from . import plan as planner
 from .kernels import launch
 from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, PRUNE_COLS_24, QSA_HEADS
 from .kernels.selection import H_CAND_MAX, HEALTH_WORDS, RECOVERY_ROWS
-from .recovery import Recovery, recovery_splits
+from .recovery import Recovery, recovery_splits, recovery_stage_rows
 
 NUM_BUCKETS = 256
 # Prime sample budgets avoid exact integer-stride aliasing on power-of-two / Pool4 chunked KV lengths.
@@ -169,8 +169,7 @@ def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Op
     rows = [r for r in (max_rows, min(max_rows, 1023), min(max_rows, 127)) if r > 0]
     arena = max(_arena_elements(r, max_kv, topk, num_heads) for r in rows) * 4
     scores = 0 if return_scores else max_rows * topk * 4
-    rec_splits = recovery_splits(max_kv) if max_kv > 0 else 1
-    rec_stage = (RECOVERY_ROWS * rec_splits * topk * 8) if rec_splits > 1 else 0
+    rec_stage = recovery_stage_rows(max_rows, max_kv, num_heads) * topk * 8
     sample_padded = math.ceil(SAMPLE_LEN / 4) * 4
     selector_bytes = (
         arena
@@ -466,8 +465,35 @@ class Selector:
                 health.zero_()
                 launch.scan_dense(q, kv, kv_scales, weights, ks, ke, dense, cand_cnt,
                                   score_divisor=self.score_divisor)
-                launch.select_dense(dense, ks, ke, self._row_ids[:num_q], scores, indices)
+                launch.select_dense(dense, ks, ke, self._row_ids[:num_q], scores, indices,
+                                    write_scores=self.return_scores)
             return health, False, None
+
+        # Short-row QSA direct dense + split select path: reuses existing arena & recovery staging buffers,
+        # skipping sampling & recovery completely (<= 64 rows up to 256K blocks, or <= 256 rows up to 32K blocks).
+        if mode == "off" and self.num_heads == QSA_HEADS and num_q * seq_len_kv <= arena.numel():
+            dd_ok = (num_q <= RECOVERY_ROWS and seq_len_kv <= 262144) or (num_q <= 256 and seq_len_kv <= 32768)
+            splits = min(self._recovery.max_splits, recovery_splits(seq_len_kv, self.num_heads))
+            if dd_ok and (splits <= 1 or num_q * splits <= self._recovery.stage_scores.shape[0]):
+                dense = arena[: num_q * seq_len_kv].view(num_q, seq_len_kv)
+                scope = launch.sm90_q_scope(q)
+                with torch.cuda.device(q.device), scope:
+                    health.zero_()
+                    launch.scan_dense(q, kv, kv_scales, weights, ks, ke, dense, cand_cnt,
+                                      score_divisor=self.score_divisor)
+                    if splits > 1:
+                        stage = num_q * splits
+                        launch.select_dense(dense, ks, ke, self._row_ids[:num_q],
+                                            self._recovery.stage_scores[:stage],
+                                            self._recovery.stage_indices[:stage], splits, write_scores=True)
+                        launch.select_staged(self._recovery.stage_scores[:stage],
+                                             self._recovery.stage_indices[:stage],
+                                             self._row_ids[:num_q], scores, indices,
+                                             write_scores=self.return_scores)
+                    else:
+                        launch.select_dense(dense, ks, ke, self._row_ids[:num_q], scores, indices,
+                                            write_scores=self.return_scores)
+                return health, False, None
 
         sample = arena[: num_q * width].view(num_q, width)
         cand_val = arena[: num_q * cap].view(num_q, cap)

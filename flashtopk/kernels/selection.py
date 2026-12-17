@@ -250,8 +250,8 @@ class Select:
         stats: Int32,
         stream: cuda.CUstream,
     ):
-        fast_max = 4096 if (self.topk <= 512 and self.source == CANDIDATES) else FAST_MAX
-        min_blocks = 5 if (self.topk <= 512 and self.source == CANDIDATES) else (4 if self.topk <= 2048 else 2)
+        fast_max = 4096 if (self.topk <= 512 and self.source in (CANDIDATES, STAGED)) else FAST_MAX
+        min_blocks = 5 if self.topk <= 512 else (4 if self.topk <= 2048 else 2)
         self.fast_max = fast_max
         self.kernel(
             values, idx, cand_cnt, ks, ke, row_map, origin, inv_delta, th_bucket,
@@ -845,22 +845,27 @@ class Select:
                     fin = Int32(0)
                     lo_s = Float32(float("inf"))
                     hi_s = Float32(float("-inf"))
-                    for base in cutlass.range(0, n, THREADS * 4, unroll=1):
-                        pos0 = base + tid * 4
-                        if aligned16 & (pos0 + Int32(4) <= n):
-                            w0, w1, w2, w3 = load_global_v4_b32(row_addr + cutlass.Int64(pos0) * cutlass.Int64(4))
-                            v0 = bits_f32(cutlass.Uint32(w0))
-                            v1 = bits_f32(cutlass.Uint32(w1))
-                            v2 = bits_f32(cutlass.Uint32(w2))
-                            v3 = bits_f32(cutlass.Uint32(w3))
+                    for base in cutlass.range(0, n, THREADS * 8, unroll=1):
+                        p0 = base + tid * 4
+                        p1 = p0 + THREADS * 4
+                        ok0 = aligned16 & (p0 + Int32(4) <= n)
+                        ok1 = aligned16 & (p1 + Int32(4) <= n)
+                        a0, a1, a2, a3 = Int32(0), Int32(0), Int32(0), Int32(0)
+                        b0, b1, b2, b3 = Int32(0), Int32(0), Int32(0), Int32(0)
+                        if ok0:
+                            a0, a1, a2, a3 = load_global_v4_b32(row_addr + cutlass.Int64(p0) * cutlass.Int64(4))
+                        if ok1:
+                            b0, b1, b2, b3 = load_global_v4_b32(row_addr + cutlass.Int64(p1) * cutlass.Int64(4))
+                        if ok0:
+                            v0, v1, v2, v3 = (
+                                bits_f32(cutlass.Uint32(a0)), bits_f32(cutlass.Uint32(a1)),
+                                bits_f32(cutlass.Uint32(a2)), bits_f32(cutlass.Uint32(a3)),
+                            )
                             if cutlass.const_expr(src != CANDIDATES):
                                 v0, v1, v2, v3 = -v0, -v1, -v2, -v3
                             store_shared_v4_b32(
-                                sVal_addr + pos0 * 4,
-                                Int32(f32_bits(v0)),
-                                Int32(f32_bits(v1)),
-                                Int32(f32_bits(v2)),
-                                Int32(f32_bits(v3)),
+                                sVal_addr + p0 * 4,
+                                Int32(f32_bits(v0)), Int32(f32_bits(v1)), Int32(f32_bits(v2)), Int32(f32_bits(v3)),
                             )
                             for v in (v0, v1, v2, v3):
                                 if finite(v):
@@ -868,9 +873,37 @@ class Select:
                                     s = -v
                                     lo_s = fmin(lo_s, s)
                                     hi_s = fmax(hi_s, s)
-                        elif pos0 < n:
+                        elif p0 < n:
                             for u in cutlass.range_constexpr(4):
-                                pos = pos0 + u
+                                pos = p0 + u
+                                if pos < n:
+                                    v = load_value(mVal, row, lo + pos, src)
+                                    sVal[pos] = v
+                                    if finite(v):
+                                        fin = fin + 1
+                                        s = -v
+                                        lo_s = fmin(lo_s, s)
+                                        hi_s = fmax(hi_s, s)
+                        if ok1:
+                            v0, v1, v2, v3 = (
+                                bits_f32(cutlass.Uint32(b0)), bits_f32(cutlass.Uint32(b1)),
+                                bits_f32(cutlass.Uint32(b2)), bits_f32(cutlass.Uint32(b3)),
+                            )
+                            if cutlass.const_expr(src != CANDIDATES):
+                                v0, v1, v2, v3 = -v0, -v1, -v2, -v3
+                            store_shared_v4_b32(
+                                sVal_addr + p1 * 4,
+                                Int32(f32_bits(v0)), Int32(f32_bits(v1)), Int32(f32_bits(v2)), Int32(f32_bits(v3)),
+                            )
+                            for v in (v0, v1, v2, v3):
+                                if finite(v):
+                                    fin = fin + 1
+                                    s = -v
+                                    lo_s = fmin(lo_s, s)
+                                    hi_s = fmax(hi_s, s)
+                        elif p1 < n:
+                            for u in cutlass.range_constexpr(4):
+                                pos = p1 + u
                                 if pos < n:
                                     v = load_value(mVal, row, lo + pos, src)
                                     sVal[pos] = v
@@ -954,9 +987,18 @@ class Select:
                         if not can_hist:
                             need_fallback = cutlass.Boolean(True)
                         else:
+                            all_fin = total == n
                             for base in cutlass.range(0, n, THREADS * 4, unroll=1):
                                 pos0 = base + tid * 4
-                                if pos0 < n:
+                                if all_fin & (pos0 + Int32(4) <= n):
+                                    w0, w1, w2, w3 = load_shared_v4_b32(sVal_addr + pos0 * 4)
+                                    for aw in (w0, w1, w2, w3):
+                                        b = fast_bin12(-bits_f32(cutlass.Uint32(aw)), worst, inv_span)
+                                        red_add_shared_u32(
+                                            hist + (b >> 1) * 4,
+                                            select_i32((b & 1) != 0, Int32(0x10000), Int32(1)),
+                                        )
+                                elif pos0 < n:
                                     w0, w1, w2, w3 = load_shared_v4_b32(sVal_addr + pos0 * 4)
                                     vs = (
                                         bits_f32(cutlass.Uint32(w0)),

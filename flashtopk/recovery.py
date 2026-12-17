@@ -29,8 +29,12 @@ SPLIT_KEYS = 16384
 MAX_SPLITS = 64
 
 
-def recovery_splits(seq_len_kv: int) -> int:
-    """Slices a per-row recovery slot is cut into: one per SPLIT_KEYS keys from SPLIT_MIN_KEYS keys."""
+def recovery_splits(seq_len_kv: int, num_heads: int = NUM_HEADS) -> int:
+    """Slices a per-row recovery slot is cut into: 8K-key slices for 4-head QSA (matching Select FAST_MAX), 16K for DSA."""
+    if num_heads == QSA_HEADS:
+        if seq_len_kv <= 8192:
+            return 1
+        return min(MAX_SPLITS, math.ceil(seq_len_kv / 8192))
     if seq_len_kv < SPLIT_MIN_KEYS:
         return 1
     return min(MAX_SPLITS, math.ceil(seq_len_kv / SPLIT_KEYS))
@@ -40,6 +44,17 @@ def dense_rows(arena_elements: int, seq_len_kv: int, num_q: int, tile_rows: int 
     """Rows whole-call recovery scores at a time in an arena of `arena_elements` floats: whole query tiles."""
     rows = arena_elements // max(seq_len_kv, 1) // tile_rows * tile_rows
     return max(tile_rows, min(rows, math.ceil(num_q / tile_rows) * tile_rows))
+
+
+def recovery_stage_rows(max_rows: int, max_kv: int, num_heads: int = NUM_HEADS) -> int:
+    """Staging rows allocated for split-dense top-k (per-row recovery and QSA short-row direct dense)."""
+    splits = recovery_splits(max_kv, num_heads) if max_kv > 0 else 1
+    if splits <= 1:
+        return 0
+    rows = RECOVERY_ROWS * splits
+    if num_heads == QSA_HEADS and max_rows > RECOVERY_ROWS and max_kv <= 32768:
+        rows = max(rows, min(max_rows, 256) * splits)
+    return rows
 
 
 class Recovery:
@@ -65,8 +80,8 @@ class Recovery:
         self.whole_ks = torch.empty(max_rows, **i32)
         self.whole_ke = torch.empty(max_rows, **i32)
         self.scratch = torch.empty(max(max_rows, RECOVERY_ROWS), **i32)
-        self.max_splits = recovery_splits(max_kv)
-        stage_rows = RECOVERY_ROWS * self.max_splits if self.max_splits > 1 else 0
+        self.max_splits = recovery_splits(max_kv, num_heads)
+        stage_rows = recovery_stage_rows(max_rows, max_kv, num_heads)
         self.stage_scores = torch.empty(stage_rows, topk, dtype=torch.float32, device=dev)
         self.stage_indices = torch.empty(stage_rows, topk, **i32)
 
@@ -87,7 +102,7 @@ class Recovery:
         slot_weights = None if weights is None else self.w_gather
         launch.scan_dense(q_slots, kv, kv_scales, slot_weights, self.slot_ks, self.slot_ke, dense,
                           self.scratch[:RECOVERY_ROWS], q_operand=operand, score_divisor=score_divisor)
-        splits = min(self.max_splits, recovery_splits(seq_len_kv))
+        splits = min(self.max_splits, recovery_splits(seq_len_kv, self.num_heads))
         if splits > 1:
             stage = RECOVERY_ROWS * splits
             launch.select_dense(dense, self.slot_ks, self.slot_ke, self.row_map, self.stage_scores[:stage],
@@ -96,7 +111,9 @@ class Recovery:
         else:
             launch.select_dense(dense, self.slot_ks, self.slot_ke, self.row_map, scores, indices)
 
-        # whole call, `chunk` rows at a time
+        # whole call, `chunk` rows at a time (impossible to trigger when num_q <= RECOVERY_ROWS)
+        if num_q <= RECOVERY_ROWS:
+            return
         chunk = dense_rows(self.arena.numel(), seq_len_kv, num_q, tile_rows=tile_rows)
         full_operand = launch.q_operand_sm90(q) if use_sm90_q else None
         for off in range(0, num_q, chunk):
