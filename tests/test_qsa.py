@@ -239,3 +239,88 @@ def test_qsa_api_contracts_empty_and_workspace():
     # pruning="always" rejected for H=4
     with pytest.raises(ValueError):
         flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.bfloat16, pruning="always")
+
+
+def test_qsa_streaming_staged_ieee12_and_subrefinement():
+    """Streaming Select(STAGED) for fast_max < n <= 32768: 1-pass IEEE-12, 2nd-level 12-bit mantissa
+    refinement (>256 in one top-12-bit bin), 24-bit tie fallback, and extended 256x64K split-dense."""
+    g = torch.Generator(device="cuda").manual_seed(2026)
+    rows, splits, k = 4, 32, QSA_TOPK
+    n = splits * k  # 16,384 (> fast_max=4096, <= 32768 -> _stream_ieee12_staged)
+    vals = torch.empty((rows, n), dtype=torch.float32, device="cuda")
+    idxs = torch.arange(n, dtype=torch.int32, device="cuda").unsqueeze(0).expand(rows, n).contiguous()
+    # Row 0: standard Gaussian (1-pass IEEE-12 direct)
+    vals[0] = torch.randn(n, generator=g, device="cuda", dtype=torch.float32)
+    # Row 1: >256 elements inside a single top-12-bit IEEE octave -> triggers 2nd-level 12-bit refinement
+    vals[1] = 64.0 + torch.rand(n, generator=g, device="cuda", dtype=torch.float32) * 0.05
+    # Row 2: >256 elements sharing top 24 bits -> triggers exact 4-pass radix fallback
+    vals[2] = 100.0 + torch.rand(n, generator=g, device="cuda", dtype=torch.float32) * 1e-6
+    # Row 3: exact ties, +/-0.0, -inf, and NaN mixed
+    vals[3] = torch.randint(-3, 4, (n,), generator=g, device="cuda", dtype=torch.int32).float()
+    vals[3, ::7] = -0.0
+    vals[3, ::11] = float("-inf")
+    vals[3, ::29] = float("nan")
+
+    row_map = torch.arange(rows, dtype=torch.int32, device="cuda")
+    got_s = torch.empty((rows, k), dtype=torch.float32, device="cuda")
+    got_i = torch.empty((rows, k), dtype=torch.int32, device="cuda")
+    launch.select_staged(vals.view(rows * splits, k), idxs.view(rows * splits, k), row_map, got_s, got_i,
+                         write_scores=True)
+    ref = canonical_topk(torch.where(torch.isfinite(vals), vals, torch.full_like(vals, float("-inf"))), k)
+    assert_same((got_s, got_i), ref)
+
+    # End-to-end extended short-row split-dense: 64 x 131072 (16 splits -> n=8192) & 256 x 65536 (8 splits)
+    for r_cnt, nk in ((64, 131072), (256, 65536)):
+        q_s, kv_s, _, _, ks_s, ke_s = make_qsa_call(r_cnt, nk, torch.float8_e4m3fn, seed=r_cnt + nk)
+        sel = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.float8_e4m3fn, pruning="off",
+                                 return_scores=True, score_divisor=QSA_DIV)
+        got = sel.run(q_s, kv_s, None, ks_s, ke_s, None)
+        assert sel.last_info.bad_rows == 0
+        ref_e2e = canonical_topk(qsa_dense_scores(q_s, kv_s, None, None, ks_s, ke_s, score_divisor=QSA_DIV), QSA_TOPK)
+        assert_same(got, ref_e2e)
+
+
+def test_qsa_select_dense_bounds_adversarial():
+    """Select(DENSE) 1-FSETP v_cut/v_gt_cut fast filter under extreme offsets, +/-0.0, +/-inf, NaN, and edge pivots."""
+    g = torch.Generator(device="cuda").manual_seed(777)
+    rows, n, k = 6, 8192, QSA_TOPK
+    dense = torch.empty((rows, n), dtype=torch.float32, device="cuda")
+    # Row 0: huge positive offset (|worst| >> span, stresses |bias| slack)
+    dense[0] = 1.0e6 + torch.rand(n, generator=g, device="cuda", dtype=torch.float32) * 0.5
+    # Row 1: huge negative offset
+    dense[1] = -1.0e6 + torch.rand(n, generator=g, device="cuda", dtype=torch.float32) * 0.5
+    # Row 2: pivot at bin 0 (few above -inf)
+    dense[2] = float("-inf")
+    dense[2, : k + 37] = torch.randn(k + 37, generator=g, device="cuda", dtype=torch.float32)
+    # Row 3: dense spike at top bin 4095
+    dense[3] = torch.randn(n, generator=g, device="cuda", dtype=torch.float32) - 10.0
+    dense[3, :600] = 50.0
+    # Row 4: mixed +/-0.0, +inf, -inf, NaN
+    dense[4] = torch.randn(n, generator=g, device="cuda", dtype=torch.float32) * 0.01
+    dense[4, :400] = -0.0
+    dense[4, 400:800] = 0.0
+    dense[4, ::17] = float("nan")
+    dense[4, ::53] = float("inf")
+    dense[4, ::71] = float("-inf")
+    # Row 5: subnormal / tiny span
+    dense[5] = torch.rand(n, generator=g, device="cuda", dtype=torch.float32) * 1.0e-30
+
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+    row_map = torch.arange(rows, dtype=torch.int32, device="cuda")
+    got_s = torch.empty((rows, k), dtype=torch.float32, device="cuda")
+    got_i = torch.empty((rows, k), dtype=torch.int32, device="cuda")
+    launch.select_dense(dense, ks, ke, row_map, got_s, got_i, splits=1, write_scores=True)
+    ref_dense = canonical_topk(torch.where(torch.isfinite(dense), dense, torch.full_like(dense, float("-inf"))), k)
+    assert_same((got_s, got_i), ref_dense)
+
+
+def test_qsa_zero_health_isolation():
+    """Direct-dense path reports zero health even after an earlier scan call on the same Selector."""
+    sel = flashtopk.Selector(QSA_TOPK, num_heads=4, dtype=torch.bfloat16, pruning="off")
+    q1, kv1, _, _, ks1, ke1 = make_qsa_call(300, 32768, torch.bfloat16, seed=1)
+    sel.run(q1, kv1, None, ks1, ke1, None)
+    q2, kv2, _, _, ks2, ke2 = make_qsa_call(64, 32768, torch.bfloat16, seed=2)
+    sel.run(q2, kv2, None, ks2, ke2, None)
+    assert sel.last_info.bad_rows == 0
+    assert bool((sel.last_info.health == 0).all())

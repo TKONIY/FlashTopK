@@ -33,6 +33,7 @@ from .common import (
     div_rn,
     fmax,
     fp32_to_i32_bits,
+    lanemask_lt,
     loose_raw_gate,
     mul_rn,
     select_f32,
@@ -435,7 +436,6 @@ class QsaScanSm100:
             tCtAcc_base = cute.make_tensor(tmem_ptr + warpgroup_idx * WG_N, tCtAcc_fake_staged.layout)
 
             lane = cute.arch.lane_idx()
-            lt_mask = (cutlass.Uint32(1) << cutlass.Uint32(lane)) - cutlass.Uint32(1)
             cC = cute.make_identity_tensor(epi_sub_mn)
             tAcc_epi = cute.flat_divide(tCtAcc_base[((None, None), 0, 0, None)], epi_sub_mn)
             tiled_copy_t2r = tcgen05.make_tmem_copy(copy_atom_t2r, tAcc_epi[(None, None, 0, 0, 0)])
@@ -479,10 +479,14 @@ class QsaScanSm100:
                     r_gates.append(cute.arch.make_warp_uniform(g))
 
             cand_cap = mCandVal.layout.shape[1]
-            val_addr = make_warp_uniform_i64(mCandVal.iterator.toint())
-            idx_addr = make_warp_uniform_i64(mCandIdx.iterator.toint())
-            val_stride = make_warp_uniform_i64(mCandVal.layout.stride[0])
-            idx_stride = make_warp_uniform_i64(mCandIdx.layout.stride[0])
+            val_row_bytes = make_warp_uniform_i64(mCandVal.layout.stride[0] * cutlass.Int64(4))
+            idx_row_bytes = make_warp_uniform_i64(mCandIdx.layout.stride[0] * cutlass.Int64(4))
+            wg_val_base = make_warp_uniform_i64(
+                mCandVal.iterator.toint() + cutlass.Int64(query_start + wg_r0) * val_row_bytes
+            )
+            wg_idx_base = make_warp_uniform_i64(
+                mCandIdx.iterator.toint() + cutlass.Int64(query_start + wg_r0) * idx_row_bytes
+            )
             scnt_addr = Int32(0)
             if cutlass.const_expr(self.has_scnt):
                 scnt_addr = sCnt.iterator.toint()
@@ -549,45 +553,69 @@ class QsaScanSm100:
                             raw.append(val)
 
                     if cutlass.const_expr(self.dense):
+                        kv_bytes = cutlass.Int64(kv_idx) * cutlass.Int64(4)
                         if interior:
                             for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
-                                row_g = query_start + sub_r0 + r
-                                store_global_b32(
-                                    val_addr + (cutlass.Int64(row_g) * val_stride + cutlass.Int64(kv_idx)) * cutlass.Int64(4),
-                                    fp32_to_i32_bits(raw[r]),
-                                )
+                                val_row = wg_val_base + cutlass.Int64(e * ROWS_PER_SUBTILE + r) * val_row_bytes
+                                store_global_b32(val_row + kv_bytes, fp32_to_i32_bits(raw[r]))
                         else:
                             for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
                                 row_g = query_start + sub_r0 + r
                                 inside = (row_g < num_q) & (kv_idx >= sWin[(sub_r0 + r, 0)]) & (kv_idx < sWin[(sub_r0 + r, 1)])
-                                store_global_b32_if(
-                                    inside,
-                                    val_addr + (cutlass.Int64(row_g) * val_stride + cutlass.Int64(kv_idx)) * cutlass.Int64(4),
-                                    fp32_to_i32_bits(raw[r]),
-                                )
+                                val_row = wg_val_base + cutlass.Int64(e * ROWS_PER_SUBTILE + r) * val_row_bytes
+                                store_global_b32_if(inside, val_row + kv_bytes, fp32_to_i32_bits(raw[r]))
                     else:
                         takes = [cutlass.Boolean(False) for _ in range(ROWS_PER_SUBTILE)]
                         any_p = cutlass.Boolean(False)
-                        if interior:
-                            for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
-                                p = raw[r] > r_gates[e * ROWS_PER_SUBTILE + r]
-                                takes[r], any_p = p, any_p | p
+                        if cutlass.const_expr(self.prescale_gate):
+                            if interior:
+                                for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
+                                    any_p = any_p | (raw[r] > r_gates[e * ROWS_PER_SUBTILE + r])
+                            else:
+                                for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
+                                    p = (
+                                        (raw[r] > r_gates[e * ROWS_PER_SUBTILE + r])
+                                        & (kv_idx >= sWin[(sub_r0 + r, 0)])
+                                        & (kv_idx < sWin[(sub_r0 + r, 1)])
+                                    )
+                                    takes[r], any_p = p, any_p | p
                         else:
-                            for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
-                                p = (
-                                    (raw[r] > r_gates[e * ROWS_PER_SUBTILE + r])
-                                    & (kv_idx >= sWin[(sub_r0 + r, 0)])
-                                    & (kv_idx < sWin[(sub_r0 + r, 1)])
-                                )
-                                takes[r], any_p = p, any_p | p
+                            if interior:
+                                for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
+                                    p = raw[r] > r_gates[e * ROWS_PER_SUBTILE + r]
+                                    takes[r], any_p = p, any_p | p
+                            else:
+                                for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
+                                    p = (
+                                        (raw[r] > r_gates[e * ROWS_PER_SUBTILE + r])
+                                        & (kv_idx >= sWin[(sub_r0 + r, 0)])
+                                        & (kv_idx < sWin[(sub_r0 + r, 1)])
+                                    )
+                                    takes[r], any_p = p, any_p | p
                         if cutlass.Uint32(cute.arch.vote_ballot_sync(any_p)) != cutlass.Uint32(0):
                             masks = [cutlass.Uint32(0) for _ in range(ROWS_PER_SUBTILE)]
-                            sc_outs = [Float32(0.0) for _ in range(ROWS_PER_SUBTILE)]
+                            exact_takes = [cutlass.Boolean(False) for _ in range(ROWS_PER_SUBTILE)]
+                            if cutlass.const_expr(self.prescale_gate):
+                                sc0, sc1 = cute.arch.mul_packed_f32x2(
+                                    (raw[0], raw[1]), (half_const, half_const), rnd=_RND_RN
+                                )
+                                sc2, sc3 = cute.arch.mul_packed_f32x2(
+                                    (raw[2], raw[3]), (half_const, half_const), rnd=_RND_RN
+                                )
+                                sc_outs = [sc0, sc1, sc2, sc3]
+                            else:
+                                sc_outs = raw
                             lane_mask_val = cutlass.Uint32(0)
                             for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
-                                sc_r = mul_rn(raw[r], half_const) if self.prescale_gate else raw[r]
-                                sc_outs[r] = sc_r
-                                exact_take = (takes[r] & (sc_r > sGate[sub_r0 + r])) if self.prescale_gate else takes[r]
+                                exact_take = cutlass.Boolean(False)
+                                if cutlass.const_expr(self.prescale_gate):
+                                    if interior:
+                                        exact_take = sc_outs[r] > sGate[sub_r0 + r]
+                                    else:
+                                        exact_take = takes[r] & (sc_outs[r] > sGate[sub_r0 + r])
+                                else:
+                                    exact_take = takes[r]
+                                exact_takes[r] = exact_take
                                 m = cutlass.Uint32(cute.arch.vote_ballot_sync(exact_take))
                                 masks[r] = m
                                 lane_mask_val = cutlass.Uint32(select_i32(lane == r, Int32(m), Int32(lane_mask_val)))
@@ -610,20 +638,22 @@ class QsaScanSm100:
                                         + cutlass.Int64(query_start + sub_r0 + lane) * cutlass.Int64(4),
                                         pop,
                                     )
+                            lt_mask = lanemask_lt()
                             for r in cutlass.range_constexpr(ROWS_PER_SUBTILE):
                                 m = masks[r]
                                 if m != cutlass.Uint32(0):
                                     base = cute.arch.shuffle_sync(lane_base, r)
-                                    if (m >> cutlass.Uint32(lane)) & cutlass.Uint32(1) != cutlass.Uint32(0):
+                                    if exact_takes[r]:
                                         pos = base + Int32(cute.arch.popc(m & lt_mask))
                                         if pos < cand_cap:
-                                            out_row = cutlass.Int64(query_start + sub_r0 + r)
+                                            row_off = cutlass.Int64(e * ROWS_PER_SUBTILE + r)
+                                            pos_bytes = cutlass.Int64(pos) * cutlass.Int64(4)
                                             store_global_b32(
-                                                val_addr + (out_row * val_stride + cutlass.Int64(pos)) * cutlass.Int64(4),
+                                                wg_val_base + row_off * val_row_bytes + pos_bytes,
                                                 fp32_to_i32_bits(-sc_outs[r]),
                                             )
                                             store_global_b32(
-                                                idx_addr + (out_row * idx_stride + cutlass.Int64(pos)) * cutlass.Int64(4),
+                                                wg_idx_base + row_off * idx_row_bytes + pos_bytes,
                                                 kv_idx,
                                             )
 

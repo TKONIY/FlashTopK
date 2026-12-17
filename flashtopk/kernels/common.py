@@ -113,6 +113,24 @@ def ctz_u32(x, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def lanemask_lt(*, loc=None, ip=None) -> cutlass.Uint32:
+    """Hardware %lanemask_lt special register: bitmask of lanes strictly less than lane_idx (1-cycle S2R)."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            cutlass.Uint32.mlir_type,
+            [],
+            "mov.u32 $0, %lanemask_lt;",
+            "=r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def fp32_to_i32_bits(value, *, loc=None, ip=None) -> Int32:
     return Int32(llvm.bitcast(Int32.mlir_type, Float32(value).ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
 

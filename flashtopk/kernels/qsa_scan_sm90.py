@@ -31,6 +31,7 @@ from .common import (
     fma_rn,
     fmax,
     fp32_to_i32_bits,
+    lanemask_lt,
     loose_raw_gate,
     mul_rn,
     select_f32,
@@ -311,7 +312,7 @@ class QsaScanSm90:
                             )
 
     @cute.jit
-    def _issue_wgmma(self, tiled_mma, acc, tCrA, tCrB, num_k, stage, qp):
+    def _issue_wgmma(self, tiled_mma, acc, tCrA, tCrB, num_k: cutlass.Constexpr, stage, qp: cutlass.Constexpr):
         warpgroup.fence()
         mma_atom = cute.make_mma_atom(tiled_mma.op)
         mma_atom.set(warpgroup.Field.ACCUMULATE, False)
@@ -319,6 +320,115 @@ class QsaScanSm90:
             cute.gemm(mma_atom, acc, tCrA[None, None, k, stage], tCrB[None, None, k, qp], acc)
             mma_atom.set(warpgroup.Field.ACCUMULATE, True)
         warpgroup.commit_group()
+
+    @cute.jit
+    def _issue_kv_wgmma(
+        self, tiled_mma, acc, tCrA, tCrB, num_k: cutlass.Constexpr, kv_pipeline, kv_cons, g, t, count_other,
+    ):
+        """Wait for block t's KV stage and issue its pass-0 WGMMA in ping-pong turn; returns the stage."""
+        kv_pipeline.consumer_wait(kv_cons)
+        stage = g * self.num_stages + kv_cons.index
+        if cutlass.const_expr(self.pingpong and self.num_q_passes == 1):
+            if (g == 1) | (t > 0):
+                cute.arch.barrier(barrier_id=2 + g, number_of_threads=256)
+        self._issue_wgmma(tiled_mma, acc, tCrA, tCrB, num_k, stage, 0)
+        if cutlass.const_expr(self.pingpong and self.num_q_passes == 1):
+            if t + g < count_other:
+                cute.arch.barrier_arrive(barrier_id=3 - g, number_of_threads=256)
+        return stage
+
+    @cute.jit
+    def _score_pass(
+        self, acc, sW, sGate, sPreGate, sWin, pass_base: cutlass.Constexpr,
+        interior, my_key, scale_mul, is_odd, row_parity, h_base,
+    ):
+        """Branchless reduction of all n_groups from WGMMA acc into (raws, take_bits) so acc frees cleanly."""
+        zero_f = Float32(0.0)
+        raws = []
+        take_bits = cutlass.Uint32(0)
+        for i in cutlass.range_constexpr(self.n_groups):
+            rl = pass_base + 2 * i + row_parity
+            a0, a1 = fmax(acc[4 * i], zero_f), fmax(acc[4 * i + 1], zero_f)
+            b0, b1 = fmax(acc[4 * i + 2], zero_f), fmax(acc[4 * i + 3], zero_f)
+            if cutlass.const_expr(self.has_weights):
+                w0, w1 = sW[(rl, h_base)], sW[(rl, h_base + 1)]
+                p0, p1 = fma_rn(a1, w1, mul_rn(a0, w0)), fma_rn(b1, w1, mul_rn(b0, w0))
+            else:
+                p0, p1 = add_rn(a0, a1), add_rn(b0, b1)
+            keep = select_f32(is_odd, p1, p0)
+            other = cute.arch.shuffle_sync_bfly(select_f32(is_odd, p0, p1), offset=1)
+            raw = add_rn(keep, other)
+            if cutlass.const_expr((self.has_scales or self.has_divisor) and not self.prescale_gate):
+                raw = mul_rn(raw, scale_mul)
+            raws.append(raw)
+            if cutlass.const_expr(not self.dense):
+                fast_gate = sPreGate[rl] if self.prescale_gate else sGate[rl]
+                in_win = interior | ((my_key >= sWin[(rl, 0)]) & (my_key < sWin[(rl, 1)]))
+                take = (raw > fast_gate) & in_win
+                take_bits = take_bits | cutlass.Uint32(select_i32(take, Int32(1 << i), Int32(0)))
+        return raws, take_bits
+
+    @cute.jit
+    def _emit_pass(
+        self, raws, take_bits, pass_base: cutlass.Constexpr, interior, my_key, query_start, num_q, inv_divisor,
+        lane, row_parity, lt_mask, sGate, sWin, scnt_addr, cand_cap,
+        tile_val_base, tile_idx_base, tile_cnt_base, val_row_bytes, idx_row_bytes,
+    ):
+        """Emit dense scores or sparse hits of one Q pass while the next WGMMA executes on Tensor Cores."""
+        if cutlass.const_expr(self.dense):
+            key_bytes = cutlass.Int64(my_key) * cutlass.Int64(4)
+            for i in cutlass.range_constexpr(self.n_groups):
+                rl = pass_base + 2 * i + row_parity
+                addr = tile_val_base + cutlass.Int64(rl) * val_row_bytes + key_bytes
+                if interior:
+                    store_global_b32(addr, fp32_to_i32_bits(raws[i]))
+                else:
+                    row_g = query_start + rl
+                    inside = (row_g < num_q) & (my_key >= sWin[(rl, 0)]) & (my_key < sWin[(rl, 1)])
+                    store_global_b32_if(inside, addr, fp32_to_i32_bits(raws[i]))
+        else:
+            if cutlass.Uint32(cute.arch.vote_ballot_sync(take_bits != cutlass.Uint32(0))) != cutlass.Uint32(0):
+                for i in cutlass.range_constexpr(self.n_groups):
+                    take = ((take_bits >> cutlass.Uint32(i)) & cutlass.Uint32(1)) != cutlass.Uint32(0)
+                    b_all = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
+                    if b_all != cutlass.Uint32(0):
+                        rl = pass_base + 2 * i + row_parity
+                        sc_out = raws[i]
+                        if cutlass.const_expr(self.prescale_gate):
+                            sc_out = mul_rn(raws[i], inv_divisor)
+                            take = take & (sc_out > sGate[rl])
+                            b_all = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
+                        if b_all != cutlass.Uint32(0):
+                            m_even = b_all & cutlass.Uint32(0x33333333)
+                            m_odd = b_all & cutlass.Uint32(0xCCCCCCCC)
+                            r_even = pass_base + 2 * i
+                            lane_base = Int32(0)
+                            for p_idx, p_lane, p_mask in ((0, 0, m_even), (1, 2, m_odd)):
+                                if (lane == p_lane) & (p_mask != cutlass.Uint32(0)):
+                                    cnt = Int32(cute.arch.popc(p_mask))
+                                    if cutlass.const_expr(self.single_split):
+                                        lane_base = atomic_add_shared_i32(
+                                            scnt_addr + Int32((r_even + p_idx) * 4), cnt
+                                        )
+                                    else:
+                                        lane_base = atomic_add_global_i32(
+                                            tile_cnt_base + cutlass.Int64((r_even + p_idx) * 4), cnt,
+                                        )
+                            base = cute.arch.shuffle_sync(lane_base, row_parity * 2)
+                            if take:
+                                my_m = cutlass.Uint32(select_i32(row_parity != 0, Int32(m_odd), Int32(m_even)))
+                                pos = base + Int32(cute.arch.popc(my_m & lt_mask))
+                                if pos < cand_cap:
+                                    rl64 = cutlass.Int64(rl)
+                                    pos_bytes = cutlass.Int64(pos) * cutlass.Int64(4)
+                                    store_global_b32(
+                                        tile_val_base + rl64 * val_row_bytes + pos_bytes,
+                                        fp32_to_i32_bits(-sc_out),
+                                    )
+                                    store_global_b32(
+                                        tile_idx_base + rl64 * idx_row_bytes + pos_bytes,
+                                        my_key,
+                                    )
 
     @cute.jit
     def _math(
@@ -335,125 +445,169 @@ class QsaScanSm90:
         num_k = cute.size(tCrA.shape[2])
 
         cand_cap = mCandVal.layout.shape[1]
-        val_addr = make_warp_uniform_i64(mCandVal.iterator.toint())
-        idx_addr = make_warp_uniform_i64(mCandIdx.iterator.toint())
-        cnt_addr = make_warp_uniform_i64(mCandCnt.iterator.toint())
-        val_stride = make_warp_uniform_i64(mCandVal.layout.stride[0])
-        idx_stride = make_warp_uniform_i64(mCandIdx.layout.stride[0])
+        val_row_bytes = make_warp_uniform_i64(mCandVal.layout.stride[0] * cutlass.Int64(4))
+        idx_row_bytes = make_warp_uniform_i64(mCandIdx.layout.stride[0] * cutlass.Int64(4))
+        tile_val_base = make_warp_uniform_i64(
+            mCandVal.iterator.toint() + cutlass.Int64(query_start) * val_row_bytes
+        )
+        tile_idx_base = make_warp_uniform_i64(
+            mCandIdx.iterator.toint() + cutlass.Int64(query_start) * idx_row_bytes
+        )
+        tile_cnt_base = make_warp_uniform_i64(
+            mCandCnt.iterator.toint() + cutlass.Int64(query_start) * cutlass.Int64(4)
+        )
         scnt_addr = sCnt.iterator.toint()
 
-        lt_mask = (cutlass.Uint32(1) << cutlass.Uint32(lane)) - cutlass.Uint32(1)
+        lt_mask = lanemask_lt()
         is_odd = (lane & 1) != 0
         row_parity = (lane >> 1) & 1
         h_base = (lane & 1) * 2
         my_key_off = 16 * warp_in_wg + (lane >> 2) + (lane & 1) * 8
-        zero_f = Float32(0.0)
 
         q_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
         kv_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, S)
         q_pipeline.consumer_wait(q_cons)
 
+        # Software-pipelined WGMMA loop for block_q=32 (acc=64 + raws=16 -> STACK:0 on sm_90a):
+        # issues block t+1's WGMMA before emitting block t's hits (matching ScanSm90).
+        # For block_q in {64, 128} (acc=128 regs), ping-pong across the two warpgroups already overlaps
+        # WGMMA with scoring/emission without spilling raws[32] across the 128-reg WGMMA accumulator.
         count = (num_kv - g + 1) // 2
         count_other = (num_kv - (1 - g) + 1) // 2
-        for t in cutlass.range(count, unroll=1):
-            blk = 2 * t + g
-            blk_lo = kv_start + blk * BLOCK_KV
-            my_key = blk_lo + my_key_off
-            interior = cute.arch.make_warp_uniform(
-                Int32((blk_lo >= cover_lo) & (blk_lo + BLOCK_KV <= cover_hi))
-            ) != Int32(0)
+        if cutlass.const_expr(self.block_q == 32):
+            stage = Int32(0)
+            if count > 0:
+                stage = self._issue_kv_wgmma(
+                    tiled_mma, acc, tCrA, tCrB, num_k, kv_pipeline, kv_cons, g, Int32(0), count_other
+                )
+            for t in cutlass.range(count, unroll=1):
+                blk = 2 * t + g
+                blk_lo = kv_start + blk * BLOCK_KV
+                my_key = blk_lo + my_key_off
+                interior = cute.arch.make_warp_uniform(
+                    Int32((blk_lo >= cover_lo) & (blk_lo + BLOCK_KV <= cover_hi))
+                ) != Int32(0)
 
-            kv_pipeline.consumer_wait(kv_cons)
-            stage = g * S + kv_cons.index
-            my_scale = Float32(1.0)
-            if cutlass.const_expr(self.has_scales):
-                my_scale = sScales[(my_key_off, stage)]
-            scale_mul = mul_rn(my_scale, inv_divisor) if (self.has_scales and self.has_divisor) else (
-                my_scale if self.has_scales else (inv_divisor if self.has_divisor else Float32(1.0))
-            )
-
-            for qp in cutlass.range_constexpr(self.num_q_passes):
-                if cutlass.const_expr(self.pingpong and self.num_q_passes == 1):
-                    if (g == 1) | (t > 0):
-                        cute.arch.barrier(barrier_id=2 + g, number_of_threads=256)
-                self._issue_wgmma(tiled_mma, acc, tCrA, tCrB, num_k, stage, qp)
-                if cutlass.const_expr(self.pingpong and self.num_q_passes == 1):
-                    if t + g < count_other:
-                        cute.arch.barrier_arrive(barrier_id=3 - g, number_of_threads=256)
                 warpgroup.wait_group(0)
-                if qp == self.num_q_passes - 1:
-                    kv_pipeline.consumer_release(kv_cons)
-                    kv_cons.advance()
+                my_scale = Float32(1.0)
+                if cutlass.const_expr(self.has_scales):
+                    my_scale = sScales[(my_key_off, stage)]
+                kv_pipeline.consumer_release(kv_cons)
+                kv_cons.advance()
+                scale_mul = mul_rn(my_scale, inv_divisor) if (self.has_scales and self.has_divisor) else (
+                    my_scale if self.has_scales else (inv_divisor if self.has_divisor else Float32(1.0))
+                )
+                raws, take_bits = self._score_pass(
+                    acc, sW, sGate, sPreGate, sWin, 0, interior, my_key, scale_mul, is_odd, row_parity, h_base
+                )
+                if t + 1 < count:
+                    stage = self._issue_kv_wgmma(
+                        tiled_mma, acc, tCrA, tCrB, num_k, kv_pipeline, kv_cons, g, t + 1, count_other
+                    )
+                self._emit_pass(
+                    raws, take_bits, 0, interior, my_key, query_start, num_q, inv_divisor,
+                    lane, row_parity, lt_mask, sGate, sWin, scnt_addr, cand_cap,
+                    tile_val_base, tile_idx_base, tile_cnt_base, val_row_bytes, idx_row_bytes,
+                )
+        else:
+            zero_f = Float32(0.0)
+            for t in cutlass.range(count, unroll=1):
+                blk = 2 * t + g
+                blk_lo = kv_start + blk * BLOCK_KV
+                my_key = blk_lo + my_key_off
+                interior = cute.arch.make_warp_uniform(
+                    Int32((blk_lo >= cover_lo) & (blk_lo + BLOCK_KV <= cover_hi))
+                ) != Int32(0)
 
-                pass_base = qp * self.pass_rows
-                for i in cutlass.range_constexpr(self.n_groups):
-                    rl = pass_base + 2 * i + row_parity
-                    a0, a1 = fmax(acc[4 * i], zero_f), fmax(acc[4 * i + 1], zero_f)
-                    b0, b1 = fmax(acc[4 * i + 2], zero_f), fmax(acc[4 * i + 3], zero_f)
-                    if cutlass.const_expr(self.has_weights):
-                        w0, w1 = sW[(rl, h_base)], sW[(rl, h_base + 1)]
-                        p0, p1 = fma_rn(a1, w1, mul_rn(a0, w0)), fma_rn(b1, w1, mul_rn(b0, w0))
-                    else:
-                        p0, p1 = add_rn(a0, a1), add_rn(b0, b1)
-                    keep = select_f32(is_odd, p1, p0)
-                    other = cute.arch.shuffle_sync_bfly(select_f32(is_odd, p0, p1), offset=1)
-                    raw = add_rn(keep, other)
-                    if cutlass.const_expr((self.has_scales or self.has_divisor) and not self.prescale_gate):
-                        raw = mul_rn(raw, scale_mul)
+                kv_pipeline.consumer_wait(kv_cons)
+                stage = g * S + kv_cons.index
+                my_scale = Float32(1.0)
+                if cutlass.const_expr(self.has_scales):
+                    my_scale = sScales[(my_key_off, stage)]
+                scale_mul = mul_rn(my_scale, inv_divisor) if (self.has_scales and self.has_divisor) else (
+                    my_scale if self.has_scales else (inv_divisor if self.has_divisor else Float32(1.0))
+                )
 
-                    row_g = query_start + rl
-                    if cutlass.const_expr(self.dense):
-                        addr = val_addr + (cutlass.Int64(row_g) * val_stride + cutlass.Int64(my_key)) * cutlass.Int64(4)
-                        if interior:
-                            store_global_b32(addr, fp32_to_i32_bits(raw))
+                for qp in cutlass.range_constexpr(self.num_q_passes):
+                    if cutlass.const_expr(self.pingpong and self.num_q_passes == 1):
+                        if (g == 1) | (t > 0):
+                            cute.arch.barrier(barrier_id=2 + g, number_of_threads=256)
+                    self._issue_wgmma(tiled_mma, acc, tCrA, tCrB, num_k, stage, qp)
+                    if cutlass.const_expr(self.pingpong and self.num_q_passes == 1):
+                        if t + g < count_other:
+                            cute.arch.barrier_arrive(barrier_id=3 - g, number_of_threads=256)
+                    warpgroup.wait_group(0)
+                    if qp == self.num_q_passes - 1:
+                        kv_pipeline.consumer_release(kv_cons)
+                        kv_cons.advance()
+
+                    pass_base = qp * self.pass_rows
+                    key_bytes = cutlass.Int64(my_key) * cutlass.Int64(4)
+                    for i in cutlass.range_constexpr(self.n_groups):
+                        rl = pass_base + 2 * i + row_parity
+                        a0, a1 = fmax(acc[4 * i], zero_f), fmax(acc[4 * i + 1], zero_f)
+                        b0, b1 = fmax(acc[4 * i + 2], zero_f), fmax(acc[4 * i + 3], zero_f)
+                        if cutlass.const_expr(self.has_weights):
+                            w0, w1 = sW[(rl, h_base)], sW[(rl, h_base + 1)]
+                            p0, p1 = fma_rn(a1, w1, mul_rn(a0, w0)), fma_rn(b1, w1, mul_rn(b0, w0))
                         else:
-                            inside = (row_g < num_q) & (my_key >= sWin[(rl, 0)]) & (my_key < sWin[(rl, 1)])
-                            store_global_b32_if(inside, addr, fp32_to_i32_bits(raw))
-                    else:
-                        fast_gate = sPreGate[rl] if self.prescale_gate else sGate[rl]
-                        take = cutlass.Boolean(False)
-                        if interior:
-                            take = raw > fast_gate
+                            p0, p1 = add_rn(a0, a1), add_rn(b0, b1)
+                        keep = select_f32(is_odd, p1, p0)
+                        other = cute.arch.shuffle_sync_bfly(select_f32(is_odd, p0, p1), offset=1)
+                        raw = add_rn(keep, other)
+                        if cutlass.const_expr((self.has_scales or self.has_divisor) and not self.prescale_gate):
+                            raw = mul_rn(raw, scale_mul)
+
+                        if cutlass.const_expr(self.dense):
+                            addr = tile_val_base + cutlass.Int64(rl) * val_row_bytes + key_bytes
+                            if interior:
+                                store_global_b32(addr, fp32_to_i32_bits(raw))
+                            else:
+                                row_g = query_start + rl
+                                inside = (row_g < num_q) & (my_key >= sWin[(rl, 0)]) & (my_key < sWin[(rl, 1)])
+                                store_global_b32_if(inside, addr, fp32_to_i32_bits(raw))
                         else:
-                            take = (raw > fast_gate) & (my_key >= sWin[(rl, 0)]) & (my_key < sWin[(rl, 1)])
-                        b_all = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
-                        if b_all != cutlass.Uint32(0):
-                            sc_out = raw
-                            if cutlass.const_expr(self.prescale_gate):
-                                sc_out = mul_rn(raw, inv_divisor)
-                                take = take & (sc_out > sGate[rl])
-                                b_all = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
+                            fast_gate = sPreGate[rl] if self.prescale_gate else sGate[rl]
+                            in_win = interior | ((my_key >= sWin[(rl, 0)]) & (my_key < sWin[(rl, 1)]))
+                            take = (raw > fast_gate) & in_win
+                            b_all = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
                             if b_all != cutlass.Uint32(0):
-                                m_even = b_all & cutlass.Uint32(0x33333333)
-                                m_odd = b_all & cutlass.Uint32(0xCCCCCCCC)
-                                r_even = pass_base + 2 * i
-                                lane_base = Int32(0)
-                                for p_idx, p_lane, p_mask in ((0, 0, m_even), (1, 2, m_odd)):
-                                    if (lane == p_lane) & (p_mask != cutlass.Uint32(0)):
-                                        cnt = Int32(cute.arch.popc(p_mask))
-                                        if cutlass.const_expr(self.single_split):
-                                            lane_base = atomic_add_shared_i32(
-                                                scnt_addr + Int32((r_even + p_idx) * 4), cnt
+                                sc_out = raw
+                                if cutlass.const_expr(self.prescale_gate):
+                                    sc_out = mul_rn(raw, inv_divisor)
+                                    take = take & (sc_out > sGate[rl])
+                                    b_all = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
+                                if b_all != cutlass.Uint32(0):
+                                    m_even = b_all & cutlass.Uint32(0x33333333)
+                                    m_odd = b_all & cutlass.Uint32(0xCCCCCCCC)
+                                    r_even = pass_base + 2 * i
+                                    lane_base = Int32(0)
+                                    for p_idx, p_lane, p_mask in ((0, 0, m_even), (1, 2, m_odd)):
+                                        if (lane == p_lane) & (p_mask != cutlass.Uint32(0)):
+                                            cnt = Int32(cute.arch.popc(p_mask))
+                                            if cutlass.const_expr(self.single_split):
+                                                lane_base = atomic_add_shared_i32(
+                                                    scnt_addr + Int32((r_even + p_idx) * 4), cnt
+                                                )
+                                            else:
+                                                lane_base = atomic_add_global_i32(
+                                                    tile_cnt_base + cutlass.Int64((r_even + p_idx) * 4), cnt,
+                                                )
+                                    base = cute.arch.shuffle_sync(lane_base, row_parity * 2)
+                                    if take:
+                                        my_m = cutlass.Uint32(select_i32(row_parity != 0, Int32(m_odd), Int32(m_even)))
+                                        pos = base + Int32(cute.arch.popc(my_m & lt_mask))
+                                        if pos < cand_cap:
+                                            rl64 = cutlass.Int64(rl)
+                                            pos_bytes = cutlass.Int64(pos) * cutlass.Int64(4)
+                                            store_global_b32(
+                                                tile_val_base + rl64 * val_row_bytes + pos_bytes,
+                                                fp32_to_i32_bits(-sc_out),
                                             )
-                                        else:
-                                            lane_base = atomic_add_global_i32(
-                                                cnt_addr + cutlass.Int64(query_start + r_even + p_idx) * cutlass.Int64(4),
-                                                cnt,
+                                            store_global_b32(
+                                                tile_idx_base + rl64 * idx_row_bytes + pos_bytes,
+                                                my_key,
                                             )
-                                base = cute.arch.shuffle_sync(lane_base, row_parity * 2)
-                                if take:
-                                    my_m = cutlass.Uint32(select_i32(row_parity != 0, Int32(m_odd), Int32(m_even)))
-                                    pos = base + Int32(cute.arch.popc(my_m & lt_mask))
-                                    if pos < cand_cap:
-                                        out_row = cutlass.Int64(row_g)
-                                        store_global_b32(
-                                            val_addr + (out_row * val_stride + cutlass.Int64(pos)) * cutlass.Int64(4),
-                                            fp32_to_i32_bits(-sc_out),
-                                        )
-                                        store_global_b32(
-                                            idx_addr + (out_row * idx_stride + cutlass.Int64(pos)) * cutlass.Int64(4),
-                                            my_key,
-                                        )
 
         q_pipeline.consumer_release(q_cons)
         q_cons.advance()

@@ -167,8 +167,13 @@ def sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.cache
+def arch_of(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
 def arch(t: torch.Tensor) -> int:
-    return torch.cuda.get_device_capability(t.device)[0]
+    return arch_of(t.device.index)
 
 
 @functools.cache
@@ -942,7 +947,8 @@ def _compile_triage(words_per_head: int, sm90: bool, heads: int = NUM_HEADS, has
 def triage(health, bad_rows, ks, ke, q, weights, row_map, slot_ks, slot_ke, q_gather, w_gather, whole_map, whole_ks,
            whole_ke) -> None:
     num_q, heads, _ = q.shape
-    words = q.contiguous().view(num_q, -1).view(torch.int32)
+    qc = q if q.is_contiguous() else q.contiguous()
+    words = qc.view(num_q, -1).view(torch.int32)
     has_weights = weights is not None
     _compile_triage(words.shape[1] // heads, arch(q) == 9, heads=heads, has_weights=has_weights)(
         health, bad_rows, ks, ke, words, weights if has_weights else w_gather, row_map, slot_ks, slot_ke, q_gather,
