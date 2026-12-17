@@ -21,7 +21,7 @@ import math
 import torch
 
 from .kernels import launch
-from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS
+from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, QSA_BLOCK_Q, QSA_HEADS
 from .kernels.selection import RECOVERY_ROWS
 
 SPLIT_MIN_KEYS = 32768
@@ -36,29 +36,31 @@ def recovery_splits(seq_len_kv: int) -> int:
     return min(MAX_SPLITS, math.ceil(seq_len_kv / SPLIT_KEYS))
 
 
-def dense_rows(arena_elements: int, seq_len_kv: int, num_q: int) -> int:
-    """Rows whole-call recovery scores at a time in an arena of `arena_elements` floats: whole 8-row tiles."""
-    rows = arena_elements // max(seq_len_kv, 1) // NEXT_N * NEXT_N
-    return max(NEXT_N, min(rows, math.ceil(num_q / NEXT_N) * NEXT_N))
+def dense_rows(arena_elements: int, seq_len_kv: int, num_q: int, tile_rows: int = NEXT_N) -> int:
+    """Rows whole-call recovery scores at a time in an arena of `arena_elements` floats: whole query tiles."""
+    rows = arena_elements // max(seq_len_kv, 1) // tile_rows * tile_rows
+    return max(tile_rows, min(rows, math.ceil(num_q / tile_rows) * tile_rows))
 
 
 class Recovery:
     """One plan's recovery buffers, for up to `max_rows` rows and `max_kv` keys. `arena` is the call's float
     workspace (free once the selection has run), at least RECOVERY_ROWS * max_kv floats."""
 
-    def __init__(self, max_rows: int, max_kv: int, topk: int, dtype: torch.dtype, arena: torch.Tensor):
+    def __init__(self, max_rows: int, max_kv: int, topk: int, dtype: torch.dtype, arena: torch.Tensor,
+                 num_heads: int = NUM_HEADS):
         dev = arena.device
         if arena.numel() < RECOVERY_ROWS * max_kv:
             raise ValueError("the recovery arena must hold RECOVERY_ROWS rows of dense scores")
         i32 = dict(dtype=torch.int32, device=dev)
         words_per_head = HEAD_DIM * torch.empty((), dtype=dtype).element_size() // 4
         self.topk = topk
+        self.num_heads = num_heads
         self.arena = arena
         self.row_map = torch.empty(RECOVERY_ROWS, **i32)
         self.slot_ks = torch.empty(RECOVERY_ROWS, **i32)
         self.slot_ke = torch.empty(RECOVERY_ROWS, **i32)
-        self.q_gather = torch.empty(RECOVERY_ROWS * NUM_HEADS * words_per_head, **i32)
-        self.w_gather = torch.empty(RECOVERY_ROWS, NUM_HEADS, dtype=torch.float32, device=dev)
+        self.q_gather = torch.zeros(RECOVERY_ROWS * num_heads * words_per_head, **i32)
+        self.w_gather = torch.zeros(RECOVERY_ROWS, num_heads, dtype=torch.float32, device=dev)
         self.whole_map = torch.empty(max_rows, **i32)
         self.whole_ks = torch.empty(max_rows, **i32)
         self.whole_ke = torch.empty(max_rows, **i32)
@@ -68,19 +70,23 @@ class Recovery:
         self.stage_scores = torch.empty(stage_rows, topk, dtype=torch.float32, device=dev)
         self.stage_indices = torch.empty(stage_rows, topk, **i32)
 
-    def run(self, q, kv, kv_scales, weights, ks, ke, health, bad_rows, scores, indices) -> None:
+    def run(self, q, kv, kv_scales, weights, ks, ke, health, bad_rows, scores, indices,
+            score_divisor: float = 1.0) -> None:
         """Enqueue the recovery of this call's selection (scores / indices, its health and bad-row table)."""
         num_q, seq_len_kv = q.shape[0], kv.shape[0]
         sm90 = launch.arch(q) == 9
+        use_sm90_q = sm90 and self.num_heads == NUM_HEADS
+        tile_rows = QSA_BLOCK_Q if self.num_heads == QSA_HEADS else NEXT_N
         launch.triage(health, bad_rows, ks, ke, q, weights, self.row_map, self.slot_ks, self.slot_ke, self.q_gather,
                       self.w_gather, self.whole_map[:num_q], self.whole_ks[:num_q], self.whole_ke[:num_q])
 
         # per-row: the gathered slots
         dense = self.arena[: RECOVERY_ROWS * seq_len_kv].view(RECOVERY_ROWS, seq_len_kv)
-        q_slots = self.q_gather.view(q.dtype).view(RECOVERY_ROWS, NUM_HEADS, HEAD_DIM)
-        operand = launch.as_operand(q_slots).view(-1, HEAD_DIM, 1) if sm90 else None
-        launch.scan_dense(q_slots, kv, kv_scales, self.w_gather, self.slot_ks, self.slot_ke, dense,
-                          self.scratch[:RECOVERY_ROWS], q_operand=operand)
+        q_slots = self.q_gather.view(q.dtype).view(RECOVERY_ROWS, self.num_heads, HEAD_DIM)
+        operand = launch.as_operand(q_slots).view(-1, HEAD_DIM, 1) if use_sm90_q else None
+        slot_weights = None if weights is None else self.w_gather
+        launch.scan_dense(q_slots, kv, kv_scales, slot_weights, self.slot_ks, self.slot_ke, dense,
+                          self.scratch[:RECOVERY_ROWS], q_operand=operand, score_divisor=score_divisor)
         splits = min(self.max_splits, recovery_splits(seq_len_kv))
         if splits > 1:
             stage = RECOVERY_ROWS * splits
@@ -91,16 +97,17 @@ class Recovery:
             launch.select_dense(dense, self.slot_ks, self.slot_ke, self.row_map, scores, indices)
 
         # whole call, `chunk` rows at a time
-        chunk = dense_rows(self.arena.numel(), seq_len_kv, num_q)
-        full_operand = launch.q_operand_sm90(q) if sm90 else None
+        chunk = dense_rows(self.arena.numel(), seq_len_kv, num_q, tile_rows=tile_rows)
+        full_operand = launch.q_operand_sm90(q) if use_sm90_q else None
         for off in range(0, num_q, chunk):
             rows = min(chunk, num_q - off)
             dense = self.arena[: rows * seq_len_kv].view(rows, seq_len_kv)
             part = slice(off, off + rows)
             operand = None
-            if sm90:
+            if use_sm90_q:
                 operand = full_operand[off * NUM_HEADS: (off + math.ceil(rows / NEXT_N) * NEXT_N) * NUM_HEADS]
-            launch.scan_dense(q[part], kv, kv_scales, weights[part], self.whole_ks[part], self.whole_ke[part], dense,
-                              self.scratch[:rows], q_operand=operand)
+            part_weights = None if weights is None else weights[part]
+            launch.scan_dense(q[part], kv, kv_scales, part_weights, self.whole_ks[part], self.whole_ke[part], dense,
+                              self.scratch[:rows], q_operand=operand, score_divisor=score_divisor)
             launch.select_dense(dense, self.whole_ks[part], self.whole_ke[part], self.whole_map[part], scores,
                                 indices)

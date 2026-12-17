@@ -11,8 +11,10 @@ from cutlass._mlir.dialects import arith, llvm, math
 from cutlass.cutlass_dsl import dsl_user_op
 
 NUM_HEADS = 32
+QSA_HEADS = 4
 HEAD_DIM = 128
-NEXT_N = 8  # query rows of a scan tile
+NEXT_N = 8  # query rows of a DSA scan tile
+QSA_BLOCK_Q = 64  # default query rows of a QSA scan tile
 BLOCK_KV = 128  # keys of a KV block: KV splits and the pruning mask are counted in these
 PRUNE_BLOCK_Q = 16  # query rows of a row-split pruning tile (SM90, SM100 16-col & FP8 24-col)
 PRUNE_COLS = 16  # default columns of the pruning operand

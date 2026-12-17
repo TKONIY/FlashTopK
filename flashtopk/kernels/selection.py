@@ -250,7 +250,9 @@ class Select:
         stats: Int32,
         stream: cuda.CUstream,
     ):
-        min_blocks = 4 if self.topk <= 2048 else 2
+        fast_max = 4096 if (self.topk <= 512 and self.source == CANDIDATES) else FAST_MAX
+        min_blocks = 5 if (self.topk <= 512 and self.source == CANDIDATES) else (4 if self.topk <= 2048 else 2)
+        self.fast_max = fast_max
         self.kernel(
             values, idx, cand_cnt, ks, ke, row_map, origin, inv_delta, th_bucket,
             scores, indices, health, bad_rows, splits, stats,
@@ -599,7 +601,7 @@ class Select:
         src = self.source
         items = (K + THREADS - 1) // THREADS
         split_u64 = (K * 3 + 3) // 4 * 2  # in Uint64 units (>= K + K/2, 16-byte aligned)
-        arena_u64 = max(FAST_MAX // 2, split_u64 + THREADS)
+        arena_u64 = max(self.fast_max // 2, split_u64 + THREADS)
         place_off = K * 2  # Int32 offset inside sArena (right after sKey[0..K-1])
         ids_u16 = ((max(K, TIE_CAP * 4) + 3) // 4) * 4  # >= K Uint16s and >= TIE_CAP Uint64s (4 KB at K<=2048)
         tid, _, _ = cute.arch.thread_idx()
@@ -657,7 +659,7 @@ class Select:
             out_row = target
 
         if active:
-            need_fallback = n > Int32(FAST_MAX)
+            need_fallback = n > Int32(self.fast_max)
             done_sorted = cutlass.Boolean(False)
             done_written = cutlass.Boolean(False)
             valid = Int32(0)
